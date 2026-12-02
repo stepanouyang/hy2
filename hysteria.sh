@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ==========================================================
-# Hysteria 2 自动化部署与管理脚本
+# Hysteria 2 单端口极简稳定版部署与管理脚本
 # 官方核心: https://github.com/HyNetworks/hysteria
 # 脚本源码: https://github.com/stepanouyang/hy2
 # ==========================================================
@@ -9,7 +9,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -20,6 +20,7 @@ BIN_PATH="/usr/local/bin/hysteria"
 CONF_DIR="/etc/hysteria"
 CONF_FILE="${CONF_DIR}/config.yaml"
 META_FILE="${CONF_DIR}/meta.env"
+ACME_DIR="${CONF_DIR}/acme"
 CLIENT_DIR="/root/hy"
 SERVICE_FILE="/etc/systemd/system/hysteria-server.service"
 AUTO_UPDATE_SERVICE="/etc/systemd/system/hysteria-update.service"
@@ -46,16 +47,6 @@ pause() {
 }
 
 detect_system() {
-    if [[ -f /etc/os-release ]]; then
-        # shellcheck disable=SC1091
-        source /etc/os-release
-        OS_ID="${ID,,}"
-        OS_LIKE="${ID_LIKE,,}"
-    else
-        OS_ID=""
-        OS_LIKE=""
-    fi
-
     if command -v apt-get >/dev/null 2>&1; then
         PKG_MGR="apt"
     elif command -v dnf >/dev/null 2>&1; then
@@ -95,14 +86,15 @@ pkg_install() {
 
 ensure_base_deps() {
     local missing=()
-    for cmd in curl openssl ss iptables; do
+    local cmd
+    for cmd in curl openssl ss; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
     if [[ ${#missing[@]} -gt 0 ]]; then
-        yellow "正在安装基础依赖..."
+        yellow "正在安装基础依赖 (curl / openssl / iproute2)..."
         case "$PKG_MGR" in
-            apt) pkg_install curl openssl iproute2 iptables ca-certificates ;;
-            dnf|yum) pkg_install curl openssl iproute iptables ca-certificates ;;
+            apt) pkg_install curl openssl iproute2 ca-certificates ;;
+            dnf|yum) pkg_install curl openssl iproute ca-certificates ;;
         esac
     fi
 }
@@ -162,12 +154,31 @@ is_udp_port_in_use() {
     local p="$1"
     local ignore_port="${2:-}"
     [[ -n "$ignore_port" && "$p" == "$ignore_port" ]] && return 1
-    ss -ulnp 2>/dev/null | awk '{print $5}' | grep -Eq "(:|\])${p}$"
+    ss -H -ulnp 2>/dev/null | awk '{print ($1=="udp" ? $5 : $4)}' | grep -Eq "(:|\])${p}$"
 }
 
 is_tcp_port_in_use() {
     local p="$1"
-    ss -tlnp 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\])${p}$"
+    ss -H -tlnp 2>/dev/null | awk '{print ($1=="tcp" ? $5 : $4)}' | grep -Eq "(:|\])${p}$"
+}
+
+is_udp_port_listening() {
+    local p="$1"
+    ss -H -ulnp 2>/dev/null | awk '{print ($1=="udp" ? $5 : $4)}' | grep -Eq "(:|\])${p}$"
+}
+
+pick_random_free_port() {
+    local ignore_port="${1:-}"
+    local attempt p
+    for (( attempt = 0; attempt < 30; attempt++ )); do
+        p=$(shuf -i 10000-55000 -n 1)
+        [[ "$p" == "$ignore_port" ]] && continue
+        if ! is_udp_port_in_use "$p"; then
+            echo "$p"
+            return 0
+        fi
+    done
+    shuf -i 10000-55000 -n 1
 }
 
 get_public_ips() {
@@ -201,9 +212,12 @@ EOF
 
 get_local_core_version() {
     if [[ -x "$BIN_PATH" ]]; then
-        "$BIN_PATH" version 2>/dev/null | awk '/^Version:/{print $2}' | head -n1
-    else
-        echo ""
+        local v
+        v=$("$BIN_PATH" version 2>/dev/null | awk '/^Version:/{print $2; exit}')
+        if [[ -z "$v" ]]; then
+            v=$("$BIN_PATH" version 2>/dev/null | grep -Eo 'v[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n1)
+        fi
+        echo "$v"
     fi
 }
 
@@ -233,7 +247,7 @@ get_auto_update_status_text() {
     fi
 }
 
-# -------------------- 防火墙管理 (无残留独立链) --------------------
+# -------------------- 防火墙管理 (单端口纯净放行 + 清理历史残留) --------------------
 
 save_firewall() {
     if command -v netfilter-persistent >/dev/null 2>&1; then
@@ -244,69 +258,84 @@ save_firewall() {
     fi
 }
 
-init_firewall_chains() {
+# 顺手彻底清除历史版本可能遗留的端口跳跃 NAT 链，避免干扰单端口
+cleanup_legacy_nat_rules() {
     local tool
     for tool in iptables ip6tables; do
         command -v "$tool" >/dev/null 2>&1 || continue
-        $tool -t nat -N HY2_PREROUTING 2>/dev/null || true
-        $tool -t nat -C PREROUTING -j HY2_PREROUTING 2>/dev/null || $tool -t nat -I PREROUTING 1 -j HY2_PREROUTING 2>/dev/null || true
-
-        $tool -N HY2_INPUT 2>/dev/null || true
-        $tool -C INPUT -j HY2_INPUT 2>/dev/null || $tool -I INPUT 1 -j HY2_INPUT 2>/dev/null || true
+        $tool -t nat -D PREROUTING -j HY2_PREROUTING 2>/dev/null || true
+        $tool -t nat -F HY2_PREROUTING 2>/dev/null || true
+        $tool -t nat -X HY2_PREROUTING 2>/dev/null || true
     done
 }
 
-clean_firewall_chains() {
-    local remove_chains="${1:-0}"
+close_firewall_port() {
+    local old_port="$1"
+    [[ -z "$old_port" ]] && return 0
+
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw delete allow "${old_port}/udp" >/dev/null 2>&1 || true
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --permanent --remove-port="${old_port}/udp" >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+}
+
+clean_all_firewall_rules() {
+    local old_port="${1:-}"
+    cleanup_legacy_nat_rules
+
     local tool
     for tool in iptables ip6tables; do
         command -v "$tool" >/dev/null 2>&1 || continue
-        $tool -t nat -F HY2_PREROUTING 2>/dev/null || true
+        $tool -D INPUT -j HY2_INPUT 2>/dev/null || true
         $tool -F HY2_INPUT 2>/dev/null || true
-        if [[ "$remove_chains" == "1" ]]; then
-            $tool -t nat -D PREROUTING -j HY2_PREROUTING 2>/dev/null || true
-            $tool -t nat -X HY2_PREROUTING 2>/dev/null || true
-            $tool -D INPUT -j HY2_INPUT 2>/dev/null || true
-            $tool -X HY2_INPUT 2>/dev/null || true
-        fi
+        $tool -X HY2_INPUT 2>/dev/null || true
     done
+
+    close_firewall_port "$old_port"
     save_firewall
 }
 
 apply_firewall_rules() {
     local port="$HY_PORT"
-    local jump_enable="$HY_JUMP_ENABLE"
-    local fp="$HY_FIRST_PORT"
-    local ep="$HY_END_PORT"
     local cert_mode="$HY_CERT_MODE"
+    local old_port="${1:-}"
 
-    init_firewall_chains
-    clean_firewall_chains 0
+    cleanup_legacy_nat_rules
 
+    # 1. iptables / ip6tables 独立链刷新
     local tool
     for tool in iptables ip6tables; do
         command -v "$tool" >/dev/null 2>&1 || continue
+        $tool -N HY2_INPUT 2>/dev/null || true
+        $tool -C INPUT -j HY2_INPUT 2>/dev/null || $tool -I INPUT 1 -j HY2_INPUT 2>/dev/null || true
+        $tool -F HY2_INPUT 2>/dev/null || true
+
         $tool -A HY2_INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
         if [[ "$cert_mode" == "acme" ]]; then
             $tool -A HY2_INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
             $tool -A HY2_INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || true
         fi
-        if [[ "$jump_enable" == "1" && -n "$fp" && -n "$ep" ]]; then
-            $tool -A HY2_INPUT -p udp --dport "${fp}:${ep}" -j ACCEPT 2>/dev/null || true
-            $tool -t nat -A HY2_PREROUTING -p udp --dport "${fp}:${ep}" -j DNAT --to-destination ":${port}" 2>/dev/null \
-                || $tool -t nat -A HY2_PREROUTING -p udp --dport "${fp}:${ep}" -j REDIRECT --to-ports "$port" 2>/dev/null || true
-        fi
     done
 
-    # 兼容 UFW / Firewalld
+    # 2. UFW / Firewalld 同步放行新端口并移除旧端口
+    if [[ -n "$old_port" && "$old_port" != "$port" ]]; then
+        close_firewall_port "$old_port"
+    fi
+
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         ufw allow "${port}/udp" >/dev/null 2>&1 || true
-        [[ "$cert_mode" == "acme" ]] && ufw allow 80/tcp >/dev/null 2>&1 && ufw allow 443/tcp >/dev/null 2>&1 || true
-        [[ "$jump_enable" == "1" && -n "$fp" && -n "$ep" ]] && ufw allow "${fp}:${ep}/udp" >/dev/null 2>&1 || true
+        if [[ "$cert_mode" == "acme" ]]; then
+            ufw allow 80/tcp >/dev/null 2>&1 || true
+            ufw allow 443/tcp >/dev/null 2>&1 || true
+        fi
     elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1 || true
-        [[ "$cert_mode" == "acme" ]] && firewall-cmd --permanent --add-service=http --add-service=https >/dev/null 2>&1 || true
-        [[ "$jump_enable" == "1" && -n "$fp" && -n "$ep" ]] && firewall-cmd --permanent --add-port="${fp}-${ep}/udp" >/dev/null 2>&1 || true
+        if [[ "$cert_mode" == "acme" ]]; then
+            firewall-cmd --permanent --add-service=http >/dev/null 2>&1 || true
+            firewall-cmd --permanent --add-service=https >/dev/null 2>&1 || true
+        fi
         firewall-cmd --reload >/dev/null 2>&1 || true
     fi
 
@@ -316,8 +345,8 @@ apply_firewall_rules() {
 # -------------------- 核心安装与原子升级 --------------------
 
 write_systemd_service() {
-    mkdir -p "$CONF_DIR"
-    cat > "$SERVICE_FILE" << 'EOF'
+    mkdir -p "$CONF_DIR" "$ACME_DIR"
+    cat > "$SERVICE_FILE" << EOF
 [Unit]
 Description=Hysteria 2 Server Service
 After=network-online.target
@@ -325,9 +354,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/hysteria server -c /etc/hysteria/config.yaml
-WorkingDirectory=/etc/hysteria
+ExecStart=${BIN_PATH} server -c ${CONF_FILE}
+WorkingDirectory=${CONF_DIR}
 Environment=HYSTERIA_LOG_LEVEL=info
+Environment=HYSTERIA_ACME_DIR=${ACME_DIR}
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 NoNewPrivileges=true
@@ -416,9 +446,6 @@ HY_ACME_EMAIL=$(printf '%q' "$HY_ACME_EMAIL")
 HY_CERT_PATH=$(printf '%q' "$HY_CERT_PATH")
 HY_KEY_PATH=$(printf '%q' "$HY_KEY_PATH")
 HY_PORT=$(printf '%q' "$HY_PORT")
-HY_JUMP_ENABLE=$(printf '%q' "$HY_JUMP_ENABLE")
-HY_FIRST_PORT=$(printf '%q' "$HY_FIRST_PORT")
-HY_END_PORT=$(printf '%q' "$HY_END_PORT")
 HY_AUTH_PWD=$(printf '%q' "$HY_AUTH_PWD")
 HY_MASQ_SITE=$(printf '%q' "$HY_MASQ_SITE")
 EOF
@@ -426,6 +453,7 @@ EOF
 }
 
 rebuild_configs() {
+    local old_port="${1:-}"
     save_meta
     get_public_ips
 
@@ -468,7 +496,7 @@ rebuild_configs() {
     } > "$CONF_FILE"
     chmod 600 "$CONF_FILE"
 
-    # 2. 生成全套客户端配置与链接
+    # 2. 生成全套单端口客户端配置与分享链接 (100% 全客户端标准兼容)
     mkdir -p "$CLIENT_DIR"
     rm -f "${CLIENT_DIR}"/url_*.txt
 
@@ -477,11 +505,6 @@ rebuild_configs() {
     if [[ "$HY_CERT_MODE" == "selfsigned" ]]; then
         insecure_bool="true"
         insecure_query="&insecure=1"
-    fi
-
-    local port_expr="$HY_PORT"
-    if [[ "$HY_JUMP_ENABLE" == "1" && -n "$HY_FIRST_PORT" && -n "$HY_END_PORT" ]]; then
-        port_expr="${HY_PORT},${HY_FIRST_PORT}-${HY_END_PORT}"
     fi
 
     local enc_pwd
@@ -496,9 +519,9 @@ rebuild_configs() {
         primary_host="[${IPV6}]"
     fi
 
-    # 2.1 官方 Hysteria 2 客户端 YAML (完全符合官方 Full Client Config)
+    # 2.1 官方 Hysteria 2 客户端 YAML
     {
-        echo "server: ${primary_host}:${port_expr}"
+        echo "server: \"${primary_host}:${HY_PORT}\""
         echo "auth: \"${esc_pwd}\""
         echo ""
         echo "tls:"
@@ -511,13 +534,6 @@ rebuild_configs() {
         echo "  initConnReceiveWindow: 20971520"
         echo "  maxConnReceiveWindow: 20971520"
         echo ""
-        if [[ "$HY_JUMP_ENABLE" == "1" ]]; then
-            echo "transport:"
-            echo "  type: udp"
-            echo "  udp:"
-            echo "    hopInterval: 30s"
-            echo ""
-        fi
         echo "fastOpen: true"
         echo ""
         echo "socks5:"
@@ -526,7 +542,7 @@ rebuild_configs() {
         echo "  listen: 127.0.0.1:1080"
     } > "${CLIENT_DIR}/hy-client.yaml"
 
-    # 2.2 完整 Clash Meta / Mihomo 配置 (含 proxy-groups 与 rules)
+    # 2.2 完整 Clash Meta / Mihomo 配置
     local proxy_names=()
     {
         echo "mixed-port: 7890"
@@ -546,51 +562,36 @@ rebuild_configs() {
             proxy_names+=("Hy2-Domain")
             echo "  - name: Hy2-Domain"
             echo "    type: hysteria2"
-            echo "    server: ${HY_DOMAIN}"
+            echo "    server: \"${HY_DOMAIN}\""
             echo "    port: ${HY_PORT}"
-            if [[ "$HY_JUMP_ENABLE" == "1" ]]; then
-                echo "    ports: \"${port_expr}\""
-                echo "    hop-interval: 30"
-            fi
             echo "    password: \"${esc_pwd}\""
             echo "    sni: \"${esc_domain}\""
             echo "    skip-cert-verify: ${insecure_bool}"
-            echo "hysteria2://${enc_pwd}@${HY_DOMAIN}:${port_expr}/?sni=${HY_DOMAIN}${insecure_query}#Hy2-Domain" > "${CLIENT_DIR}/url_domain.txt"
-            echo "hysteria2://${enc_pwd}@${HY_DOMAIN}:${HY_PORT}/?sni=${HY_DOMAIN}${insecure_query}#Hy2-Domain-NoHop" > "${CLIENT_DIR}/url_domain_nohop.txt"
+            echo "hysteria2://${enc_pwd}@${HY_DOMAIN}:${HY_PORT}/?sni=${HY_DOMAIN}${insecure_query}#Hy2-Domain" > "${CLIENT_DIR}/url_domain.txt"
         fi
 
         if [[ -n "$IPV4" ]]; then
             proxy_names+=("Hy2-IPv4")
             echo "  - name: Hy2-IPv4"
             echo "    type: hysteria2"
-            echo "    server: ${IPV4}"
+            echo "    server: \"${IPV4}\""
             echo "    port: ${HY_PORT}"
-            if [[ "$HY_JUMP_ENABLE" == "1" ]]; then
-                echo "    ports: \"${port_expr}\""
-                echo "    hop-interval: 30"
-            fi
             echo "    password: \"${esc_pwd}\""
             echo "    sni: \"${esc_domain}\""
             echo "    skip-cert-verify: ${insecure_bool}"
-            echo "hysteria2://${enc_pwd}@${IPV4}:${port_expr}/?sni=${HY_DOMAIN}${insecure_query}#Hy2-IPv4" > "${CLIENT_DIR}/url_v4.txt"
-            echo "hysteria2://${enc_pwd}@${IPV4}:${HY_PORT}/?sni=${HY_DOMAIN}${insecure_query}#Hy2-IPv4-NoHop" > "${CLIENT_DIR}/url_v4_nohop.txt"
+            echo "hysteria2://${enc_pwd}@${IPV4}:${HY_PORT}/?sni=${HY_DOMAIN}${insecure_query}#Hy2-IPv4" > "${CLIENT_DIR}/url_v4.txt"
         fi
 
         if [[ -n "$IPV6" ]]; then
             proxy_names+=("Hy2-IPv6")
             echo "  - name: Hy2-IPv6"
             echo "    type: hysteria2"
-            echo "    server: ${IPV6}"
+            echo "    server: \"${IPV6}\""
             echo "    port: ${HY_PORT}"
-            if [[ "$HY_JUMP_ENABLE" == "1" ]]; then
-                echo "    ports: \"${port_expr}\""
-                echo "    hop-interval: 30"
-            fi
             echo "    password: \"${esc_pwd}\""
             echo "    sni: \"${esc_domain}\""
             echo "    skip-cert-verify: ${insecure_bool}"
-            echo "hysteria2://${enc_pwd}@[${IPV6}]:${port_expr}/?sni=${HY_DOMAIN}${insecure_query}#Hy2-IPv6" > "${CLIENT_DIR}/url_v6.txt"
-            echo "hysteria2://${enc_pwd}@[${IPV6}]:${HY_PORT}/?sni=${HY_DOMAIN}${insecure_query}#Hy2-IPv6-NoHop" > "${CLIENT_DIR}/url_v6_nohop.txt"
+            echo "hysteria2://${enc_pwd}@[${IPV6}]:${HY_PORT}/?sni=${HY_DOMAIN}${insecure_query}#Hy2-IPv6" > "${CLIENT_DIR}/url_v6.txt"
         fi
 
         echo ""
@@ -598,6 +599,7 @@ rebuild_configs() {
         echo "  - name: PROXY"
         echo "    type: select"
         echo "    proxies:"
+        local name
         for name in "${proxy_names[@]}"; do
             echo "      - ${name}"
         done
@@ -608,21 +610,26 @@ rebuild_configs() {
         echo "  - MATCH,PROXY"
     } > "${CLIENT_DIR}/clash-meta.yaml"
 
-    apply_firewall_rules
+    apply_firewall_rules "$old_port"
 }
 
 restart_and_verify() {
     systemctl enable hysteria-server.service >/dev/null 2>&1
     systemctl restart hysteria-server.service
     sleep 2
-    if systemctl is-active --quiet hysteria-server.service; then
-        green "Hysteria 2 服务启动并运行正常！"
-        return 0
-    else
+
+    if ! systemctl is-active --quiet hysteria-server.service; then
         red "Hysteria 2 服务启动失败！最近 15 行日志如下："
         journalctl -u hysteria-server.service -n 15 --no-pager
         return 1
     fi
+
+    if [[ -n "${HY_PORT:-}" ]] && is_udp_port_listening "$HY_PORT"; then
+        green "Hysteria 2 服务运行正常，已实测监听 UDP ${HY_PORT}！"
+    else
+        yellow "Hysteria 2 进程已启动，请运行 ss -ulnp | grep hysteria 复核监听状态。"
+    fi
+    return 0
 }
 
 # -------------------- 交互式参数配置 (全循环校验) --------------------
@@ -648,12 +655,25 @@ prompt_cert() {
                 [[ -z "$sni_input" ]] && sni_input="www.bing.com"
 
                 mkdir -p "$CONF_DIR"
-                openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                rm -f "${CONF_DIR}/private.key" "${CONF_DIR}/cert.crt"
+                if ! openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
                     -keyout "${CONF_DIR}/private.key" \
                     -out "${CONF_DIR}/cert.crt" \
                     -subj "/CN=${sni_input}" \
                     -addext "subjectAltName=DNS:${sni_input}" \
-                    -days 3650 >/dev/null 2>&1
+                    -days 3650 >/dev/null 2>&1; then
+                    openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                        -keyout "${CONF_DIR}/private.key" \
+                        -out "${CONF_DIR}/cert.crt" \
+                        -subj "/CN=${sni_input}" \
+                        -days 3650 >/dev/null 2>&1
+                fi
+
+                if [[ ! -s "${CONF_DIR}/cert.crt" || ! -s "${CONF_DIR}/private.key" ]]; then
+                    red "自签证书生成失败，请检查 openssl 是否正常！"
+                    return 1
+                fi
+
                 chmod 600 "${CONF_DIR}/private.key"
                 chmod 644 "${CONF_DIR}/cert.crt"
 
@@ -736,19 +756,19 @@ prompt_cert() {
 }
 
 prompt_port() {
-    local check_jump_conflict="${1:-0}"
-    local old_port="${HY_PORT:-}"
+    local old_port="${1:-${HY_PORT:-}}"
     echo ""
     green "=================================================="
-    green " 配置 Hysteria 2 主监听端口 (UDP)"
+    green " 配置 Hysteria 2 监听端口 (UDP 单端口)"
     green "=================================================="
+    [[ -n "$old_port" ]] && echo -e " 当前端口: ${YELLOW}UDP ${old_port}${PLAIN}"
 
     local p
     while true; do
-        read -rp "请输入主监听端口 [1-65535] (回车随机生成): " p </dev/tty
+        read -rp "请输入新端口 [1-65535] (回车自动分配随机空闲端口): " p </dev/tty
         if [[ -z "$p" ]]; then
-            p=$(shuf -i 10000-50000 -n 1)
-            yellow "已随机分配端口: ${p}"
+            p=$(pick_random_free_port "$old_port")
+            yellow "已自动分配空闲端口: ${p}"
         fi
         if ! is_valid_port "$p"; then
             red "端口必须为 1-65535 之间的整数！"
@@ -758,65 +778,9 @@ prompt_port() {
             red "UDP 端口 ${p} 已被其他程序占用，请更换！"
             continue
         fi
-        if [[ "$check_jump_conflict" == "1" && "$HY_JUMP_ENABLE" == "1" ]]; then
-            if (( p >= HY_FIRST_PORT && p <= HY_END_PORT )); then
-                red "主端口 (${p}) 不能落在当前跳跃区间 (${HY_FIRST_PORT}-${HY_END_PORT}) 内，请避开！"
-                continue
-            fi
-        fi
         HY_PORT="$p"
-        green "主监听端口已设置为: ${HY_PORT}"
+        green "监听端口已设置为: UDP ${HY_PORT}"
         break
-    done
-}
-
-prompt_jump() {
-    echo ""
-    green "=================================================="
-    green " 配置端口跳跃 (Port Hopping)"
-    green "=================================================="
-    echo -e " ${GREEN}1.${PLAIN} 单端口模式 (默认)"
-    echo -e " ${GREEN}2.${PLAIN} 启用端口跳跃 (推荐: 对抗运营商单端口 UDP 限速/阻断)"
-
-    local choice fp ep
-    while true; do
-        read -rp "请选择端口模式 [1-2] (回车默认 1): " choice </dev/tty
-        [[ -z "$choice" ]] && choice=1
-        case "$choice" in
-            1)
-                HY_JUMP_ENABLE="0"
-                HY_FIRST_PORT=""
-                HY_END_PORT=""
-                yellow "已设置为单端口模式。"
-                break
-                ;;
-            2)
-                while true; do
-                    read -rp "请输入跳跃起始端口 [10000-65535] (回车默认 20000): " fp </dev/tty
-                    [[ -z "$fp" ]] && fp=20000
-                    read -rp "请输入跳跃末尾端口 [10000-65535] (回车默认 40000): " ep </dev/tty
-                    [[ -z "$ep" ]] && ep=40000
-
-                    if ! is_valid_port "$fp" || ! is_valid_port "$ep"; then
-                        red "端口必须为 1-65535 之间的整数！"
-                    elif (( fp >= ep )); then
-                        red "起始端口 (${fp}) 必须小于末尾端口 (${ep})！"
-                    elif (( HY_PORT >= fp && HY_PORT <= ep )); then
-                        red "主监听端口 (${HY_PORT}) 不能位于跳跃区间 (${fp}-${ep}) 内，请避开！"
-                    else
-                        HY_JUMP_ENABLE="1"
-                        HY_FIRST_PORT="$fp"
-                        HY_END_PORT="$ep"
-                        green "端口跳跃区间已设置为: ${fp}-${ep} -> :${HY_PORT}"
-                        break
-                    fi
-                done
-                break
-                ;;
-            *)
-                red "无效选项，请输入 1 或 2！"
-                ;;
-        esac
     done
 }
 
@@ -862,9 +826,14 @@ action_install() {
         return 1
     fi
 
-    # 安装可选持久化组件
+    local prev_port=""
+    if load_meta 2>/dev/null; then
+        prev_port="${HY_PORT:-}"
+    fi
+
+    # 安装可选工具 (不阻塞主流程)
     if [[ "$PKG_MGR" == "apt" ]]; then
-        pkg_install iptables-persistent netfilter-persistent qrencode || true
+        pkg_install qrencode iptables-persistent netfilter-persistent || true
     else
         pkg_install qrencode || true
     fi
@@ -873,18 +842,35 @@ action_install() {
     install_or_upgrade_core || return 1
 
     HY_PORT=""
-    HY_JUMP_ENABLE="0"
-    HY_FIRST_PORT=""
-    HY_END_PORT=""
-
-    prompt_cert
-    prompt_port 0
-    prompt_jump
+    prompt_cert || return 1
+    prompt_port "$prev_port"
     prompt_pwd
     prompt_masq
 
-    rebuild_configs
+    rebuild_configs "$prev_port"
     restart_and_verify && action_show_conf
+}
+
+action_quick_change_port() {
+    if ! load_meta; then
+        red "尚未安装或未检测到节点配置，请先执行选项 1 安装！"
+        return 1
+    fi
+
+    local old_port="$HY_PORT"
+    prompt_port "$old_port"
+
+    if [[ "$HY_PORT" == "$old_port" ]]; then
+        yellow "端口未发生变化 (仍为 UDP ${HY_PORT})，无需重启。"
+        return 0
+    fi
+
+    rebuild_configs "$old_port"
+    if restart_and_verify; then
+        green "端口已从 ${old_port} 切换为 ${HY_PORT}，全部客户端配置与链接已同步更新！"
+        yellow "提示: 如 VPS 控制台开启了外部安全组，请同步放行 UDP ${HY_PORT}。"
+        action_show_conf
+    fi
 }
 
 action_service_control() {
@@ -892,12 +878,13 @@ action_service_control() {
         red "尚未安装 Hysteria 2！"
         return 1
     fi
+    load_meta 2>/dev/null || true
     while true; do
         echo ""
         cyan "--- 服务控制 [当前状态: $(get_service_status_text)] ---"
         echo -e " ${GREEN}1.${PLAIN} 启动服务"
         echo -e " ${GREEN}2.${PLAIN} 停止服务"
-        echo -e " ${GREEN}3.${PLAIN} 重启服务"
+        echo -e " ${GREEN}3.${PLAIN} 重启服务并校验监听"
         echo -e " ${GREEN}4.${PLAIN} 查看最近 30 条运行日志"
         echo -e " ${GREEN}0.${PLAIN} 返回主菜单"
         read -rp "请选择 [0-4]: " opt </dev/tty
@@ -920,28 +907,26 @@ action_modify_conf() {
 
     while true; do
         echo ""
-        cyan "--- 修改节点配置 (修改后自动同步重建全部客户端链接) ---"
-        echo -e " ${GREEN}1.${PLAIN} 修改主监听端口       (当前: ${YELLOW}${HY_PORT}${PLAIN})"
-        echo -e " ${GREEN}2.${PLAIN} 修改/开关端口跳跃    (当前: ${YELLOW}$([[ "$HY_JUMP_ENABLE" == "1" ]] && echo "${HY_FIRST_PORT}-${HY_END_PORT}" || echo "未启用")${PLAIN})"
-        echo -e " ${GREEN}3.${PLAIN} 修改认证密码         (当前: ${YELLOW}${HY_AUTH_PWD}${PLAIN})"
-        echo -e " ${GREEN}4.${PLAIN} 修改 TLS 证书模式    (当前: ${YELLOW}${HY_CERT_MODE} / ${HY_DOMAIN}${PLAIN})"
-        echo -e " ${GREEN}5.${PLAIN} 修改 HTTP 伪装网站   (当前: ${YELLOW}${HY_MASQ_SITE}${PLAIN})"
+        cyan "--- 修改其他节点配置 (修改后自动同步客户端链接) ---"
+        echo -e " ${GREEN}1.${PLAIN} 更换监听端口       (当前: ${YELLOW}UDP ${HY_PORT}${PLAIN})"
+        echo -e " ${GREEN}2.${PLAIN} 修改认证密码       (当前: ${YELLOW}${HY_AUTH_PWD}${PLAIN})"
+        echo -e " ${GREEN}3.${PLAIN} 修改 TLS 证书模式  (当前: ${YELLOW}${HY_CERT_MODE} / ${HY_DOMAIN}${PLAIN})"
+        echo -e " ${GREEN}4.${PLAIN} 修改 HTTP 伪装网站 (当前: ${YELLOW}${HY_MASQ_SITE}${PLAIN})"
         echo -e " ${GREEN}0.${PLAIN} 返回主菜单"
-        read -rp "请选择 [0-5]: " opt </dev/tty
+        read -rp "请选择 [0-4]: " opt </dev/tty
 
-        local changed=0
+        local changed=0 old_port="$HY_PORT"
         case "$opt" in
-            1) prompt_port 1; changed=1 ;;
-            2) prompt_jump; changed=1 ;;
-            3) prompt_pwd; changed=1 ;;
-            4) prompt_cert; changed=1 ;;
-            5) prompt_masq; changed=1 ;;
+            1) prompt_port "$old_port"; changed=1 ;;
+            2) prompt_pwd; changed=1 ;;
+            3) prompt_cert && changed=1 ;;
+            4) prompt_masq; changed=1 ;;
             0) break ;;
             *) red "无效选项，请重新输入！" ;;
         esac
 
         if [[ $changed -eq 1 ]]; then
-            rebuild_configs
+            rebuild_configs "$old_port"
             restart_and_verify
             green "服务端与所有客户端配置/分享链接已同步更新！"
         fi
@@ -956,15 +941,10 @@ action_show_conf() {
 
     echo ""
     echo "================================================================================"
-    green " Hysteria 2 节点配置总览"
+    green " Hysteria 2 节点配置总览 (纯单端口高兼容模式)"
     echo "================================================================================"
     echo -e " 证书模式 : ${YELLOW}${HY_CERT_MODE}${PLAIN} (SNI/域名: ${HY_DOMAIN})"
-    echo -e " 主端口   : ${YELLOW}UDP ${HY_PORT}${PLAIN}"
-    if [[ "$HY_JUMP_ENABLE" == "1" ]]; then
-        echo -e " 端口跳跃 : ${GREEN}已开启 (${HY_FIRST_PORT}-${HY_END_PORT} -> :${HY_PORT})${PLAIN}"
-    else
-        echo -e " 端口跳跃 : ${YELLOW}单端口模式${PLAIN}"
-    fi
+    echo -e " 监听端口 : ${YELLOW}UDP ${HY_PORT}${PLAIN}"
     echo -e " 连接密码 : ${YELLOW}${HY_AUTH_PWD}${PLAIN}"
     echo -e " 伪装站点 : ${YELLOW}https://${HY_MASQ_SITE}${PLAIN}"
     echo "--------------------------------------------------------------------------------"
@@ -972,36 +952,24 @@ action_show_conf() {
     echo -e "  • 官方客户端 YAML : ${CYAN}${CLIENT_DIR}/hy-client.yaml${PLAIN}"
     echo -e "  • Clash/Mihomo    : ${CYAN}${CLIENT_DIR}/clash-meta.yaml${PLAIN}"
     echo "--------------------------------------------------------------------------------"
-    yellow "一键导入分享链接 (Shadowrocket / v2rayN / Nekoray / Happ / Karing):"
+    yellow "一键导入分享链接 (Shadowrocket / v2rayN / Nekoray / Clash / Happ / Karing):"
     echo ""
 
     if [[ -f "${CLIENT_DIR}/url_domain.txt" ]]; then
         green "【域名节点 (推荐)】:"
         cat "${CLIENT_DIR}/url_domain.txt"
-        if [[ "$HY_JUMP_ENABLE" == "1" && -f "${CLIENT_DIR}/url_domain_nohop.txt" ]]; then
-            yellow "【域名单端口备用】:"
-            cat "${CLIENT_DIR}/url_domain_nohop.txt"
-        fi
         echo ""
     fi
 
     if [[ -f "${CLIENT_DIR}/url_v4.txt" ]]; then
         green "【IPv4 节点】:"
         cat "${CLIENT_DIR}/url_v4.txt"
-        if [[ "$HY_JUMP_ENABLE" == "1" && -f "${CLIENT_DIR}/url_v4_nohop.txt" ]]; then
-            yellow "【IPv4 单端口备用】:"
-            cat "${CLIENT_DIR}/url_v4_nohop.txt"
-        fi
         echo ""
     fi
 
     if [[ -f "${CLIENT_DIR}/url_v6.txt" ]]; then
         green "【IPv6 节点】:"
         cat "${CLIENT_DIR}/url_v6.txt"
-        if [[ "$HY_JUMP_ENABLE" == "1" && -f "${CLIENT_DIR}/url_v6_nohop.txt" ]]; then
-            yellow "【IPv6 单端口备用】:"
-            cat "${CLIENT_DIR}/url_v6_nohop.txt"
-        fi
         echo ""
     fi
 
@@ -1028,6 +996,8 @@ core_check_and_upgrade() {
         [[ "$silent" == "0" ]] && red "尚未安装 Hysteria 2，请先安装！"
         return 1
     fi
+
+    load_meta 2>/dev/null || true
 
     local local_ver latest_ver
     local_ver=$(get_local_core_version)
@@ -1088,8 +1058,12 @@ disable_auto_update_timer() {
 
 action_core_menu() {
     while true; do
+        local cur_ver
+        cur_ver=$(get_local_core_version)
+        [[ -z "$cur_ver" ]] && cur_ver="未安装"
+
         echo ""
-        cyan "--- 内核升级管理 [当前: $(get_local_core_version || echo 未安装) | 自动升级: $(get_auto_update_status_text)] ---"
+        cyan "--- 内核升级管理 [当前: ${cur_ver} | 自动升级: $(get_auto_update_status_text)] ---"
         echo -e " ${GREEN}1.${PLAIN} 立即检查并更新 Hysteria 2 官方内核"
         echo -e " ${GREEN}2.${PLAIN} 开启每周自动检查更新 (systemd timer)"
         echo -e " ${GREEN}3.${PLAIN} 关闭自动检查更新"
@@ -1162,6 +1136,11 @@ action_uninstall() {
         return 0
     fi
 
+    local old_port=""
+    if load_meta 2>/dev/null; then
+        old_port="${HY_PORT:-}"
+    fi
+
     systemctl stop hysteria-server.service >/dev/null 2>&1 || true
     systemctl disable hysteria-server.service >/dev/null 2>&1 || true
     disable_auto_update_timer
@@ -1171,57 +1150,56 @@ action_uninstall() {
     rm -rf "$BIN_PATH" "$CONF_DIR" "$CLIENT_DIR" /usr/local/bin/hy2 /usr/bin/hy2 "$SELF_PATH"
     systemctl daemon-reload
 
-    clean_firewall_chains 1
+    clean_all_firewall_rules "$old_port"
     green "Hysteria 2 及所有关联规则与脚本已彻底清理干净！"
     exit 0
 }
 
-# -------------------- 主菜单 (死循环防意外退出) --------------------
+# -------------------- 主菜单 --------------------
 
 show_menu() {
     while true; do
         clear
-        local local_ver
+        local local_ver port_info="未配置"
         local_ver=$(get_local_core_version)
-        local port_info="未配置"
-        if load_meta 2>/dev/null; then
-            if [[ "$HY_JUMP_ENABLE" == "1" ]]; then
-                port_info="UDP ${HY_PORT} (跳跃 ${HY_FIRST_PORT}-${HY_END_PORT})"
-            else
-                port_info="UDP ${HY_PORT} (单端口)"
-            fi
+        [[ -z "$local_ver" ]] && local_ver="未安装"
+
+        if load_meta 2>/dev/null && [[ -n "${HY_PORT:-}" ]]; then
+            port_info="UDP ${HY_PORT}"
         fi
 
         echo "============================================================="
-        echo -e "       ${GREEN}Hysteria 2 管理脚本 v${SCRIPT_VERSION}${PLAIN}"
+        echo -e "       ${GREEN}Hysteria 2 管理脚本 v${SCRIPT_VERSION} (单端口稳定版)${PLAIN}"
         echo -e "       ${CYAN}安装源: github.com/${SCRIPT_REPO}${PLAIN}"
         echo "============================================================="
-        echo -e " 服务状态 : $(get_service_status_text)   |   内核版本 : ${YELLOW}${local_ver:-未安装}${PLAIN}"
+        echo -e " 服务状态 : $(get_service_status_text)   |   内核版本 : ${YELLOW}${local_ver}${PLAIN}"
         echo -e " 监听端口 : ${CYAN}${port_info}${PLAIN}"
         echo -e " 自动升级 : $(get_auto_update_status_text)"
         echo "-------------------------------------------------------------"
         echo -e " ${GREEN}1.${PLAIN} 安装 / 重新部署 Hysteria 2"
-        echo -e " ${GREEN}2.${PLAIN} 服务控制 (启动 / 停止 / 重启 / 日志)"
-        echo -e " ${GREEN}3.${PLAIN} 修改节点配置 (端口 / 跳跃 / 密码 / 证书 / 伪装)"
+        echo -e " ${GREEN}2.${PLAIN} 一键更换端口 (自动同步防火墙与分享链接)"
+        echo -e " ${GREEN}3.${PLAIN} 修改其他配置 (密码 / 证书 / 伪装站点)"
         echo -e " ${GREEN}4.${PLAIN} 查看客户端配置与分享链接"
+        echo -e " ${GREEN}5.${PLAIN} 服务控制 (启动 / 停止 / 重启 / 日志)"
         echo " -----------------------------------------------------------"
-        echo -e " ${GREEN}5.${PLAIN} 内核升级与定时自动更新管理"
-        echo -e " ${GREEN}6.${PLAIN} 检查并更新本管理脚本 (${SCRIPT_REPO})"
-        echo -e " ${RED}7.${PLAIN} 彻底卸载 Hysteria 2"
+        echo -e " ${GREEN}6.${PLAIN} 内核升级与定时自动更新管理"
+        echo -e " ${GREEN}7.${PLAIN} 检查并更新本管理脚本 (${SCRIPT_REPO})"
+        echo -e " ${RED}8.${PLAIN} 彻底卸载 Hysteria 2"
         echo -e " ${GREEN}0.${PLAIN} 退出脚本"
         echo "============================================================="
-        read -rp "请输入选项 [0-7]: " choice </dev/tty
+        read -rp "请输入选项 [0-8]: " choice </dev/tty
 
         case "$choice" in
             1) action_install; pause ;;
-            2) action_service_control ;;
+            2) action_quick_change_port; pause ;;
             3) action_modify_conf ;;
             4) action_show_conf; pause ;;
-            5) action_core_menu ;;
-            6) action_self_update; pause ;;
-            7) action_uninstall ;;
+            5) action_service_control ;;
+            6) action_core_menu ;;
+            7) action_self_update; pause ;;
+            8) action_uninstall ;;
             0) exit 0 ;;
-            *) red "无效选项，请输入 0-7 之间的数字！"; sleep 1 ;;
+            *) red "无效选项，请输入 0-8 之间的数字！"; sleep 1 ;;
         esac
     done
 }
