@@ -9,7 +9,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="2.1.1"
+SCRIPT_VERSION="2.1.2"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -37,7 +37,10 @@ green()  { echo -e "${GREEN}\033[01m$1${PLAIN}"; }
 yellow() { echo -e "${YELLOW}\033[01m$1${PLAIN}"; }
 cyan()   { echo -e "${CYAN}\033[01m$1${PLAIN}"; }
 
-[[ $EUID -ne 0 ]] && red "错误: 请使用 root 用户运行此脚本！" && exit 1
+if [[ $EUID -ne 0 ]]; then
+    red "错误: 请使用 root 用户运行此脚本！"
+    exit 1
+fi
 
 # -------------------- 基础工具函数 --------------------
 
@@ -88,7 +91,9 @@ ensure_base_deps() {
     local missing=()
     local cmd
     for cmd in curl openssl ss; do
-        command -v "$cmd" >/dev/null 2>&1 \vert{}\vert{} missing+=("$cmd")
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            missing+=("$cmd")
+        fi
     done
     if [[ ${#missing[@]} -gt 0 ]]; then
         yellow "正在安装基础依赖 (curl / openssl / iproute2)..."
@@ -100,18 +105,18 @@ ensure_base_deps() {
 }
 
 ensure_self_installed() {
-    local current_real
-    current_real=$(readlink -f "$0" 2>/dev/null || echo "")
+    local current_real=""
+    current_real=$(readlink -f "$0" 2>/dev/null)
 
     if [[ -f "$0" && "$current_real" != "$SELF_PATH" ]]; then
-        cp -f "$0" "$SELF_PATH" 2>/dev/null || true
+        cp -f "$0" "$SELF_PATH" 2>/dev/null
     elif [[ ! -f "$SELF_PATH" ]]; then
-        curl -fsSL --connect-timeout 10 "$SCRIPT_RAW_URL" -o "$SELF_PATH" 2>/dev/null || true
+        curl -fsSL --connect-timeout 10 "$SCRIPT_RAW_URL" -o "$SELF_PATH" 2>/dev/null
     fi
 
     if [[ -f "$SELF_PATH" ]]; then
         chmod +x "$SELF_PATH"
-        ln -sf "$SELF_PATH" /usr/local/bin/hy2 2>/dev/null || true
+        ln -sf "$SELF_PATH" /usr/local/bin/hy2 2>/dev/null
     fi
 }
 
@@ -153,18 +158,38 @@ is_valid_port() {
 is_udp_port_in_use() {
     local p="$1"
     local ignore_port="${2:-}"
-    [[ -n "$ignore_port" && "$p" == "$ignore_port" ]] && return 1
-    ss -H -ulnp 2>/dev/null | awk '{print ($1=="udp" ? $5 : $4)}' | grep -Eq "(:|\])${p}$"
+    local list
+    if [[ -n "$ignore_port" && "$p" == "$ignore_port" ]]; then
+        return 1
+    fi
+    list=$(ss -H -ulnp 2>/dev/null)
+    awk -v port="$p" '{
+        addr = ($1 == "udp" ? $5 : $4)
+        n = split(addr, a, ":")
+        if (a[n] == port) found = 1
+    } END { exit !found }' <<< "$list"
 }
 
 is_tcp_port_in_use() {
     local p="$1"
-    ss -H -tlnp 2>/dev/null | awk '{print ($1=="tcp" ? $5 : $4)}' | grep -Eq "(:|\])${p}$"
+    local list
+    list=$(ss -H -tlnp 2>/dev/null)
+    awk -v port="$p" '{
+        addr = ($1 == "tcp" ? $5 : $4)
+        n = split(addr, a, ":")
+        if (a[n] == port) found = 1
+    } END { exit !found }' <<< "$list"
 }
 
 is_udp_port_listening() {
     local p="$1"
-    ss -H -ulnp 2>/dev/null | awk '{print ($1=="udp" ? $5 : $4)}' | grep -Eq "(:|\])${p}$"
+    local list
+    list=$(ss -H -ulnp 2>/dev/null)
+    awk -v port="$p" '{
+        addr = ($1 == "udp" ? $5 : $4)
+        n = split(addr, a, ":")
+        if (a[n] == port) found = 1
+    } END { exit !found }' <<< "$list"
 }
 
 pick_random_free_port() {
@@ -182,20 +207,38 @@ pick_random_free_port() {
 }
 
 get_public_ips() {
-    IPV4=$(curl -s4m5 https://api.ipify.org 2>/dev/null || curl -s4m5 https://api.ip.sb/ip 2>/dev/null || echo "")
-    IPV6=$(curl -s6m5 https://api64.ipify.org 2>/dev/null || curl -s6m5 https://api.ip.sb/ip 2>/dev/null || echo "")
-    [[ "$IPV4" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || IPV4=""
-    [[ "$IPV6" == *:* ]] || IPV6=""
+    IPV4=$(curl -s4m5 https://api.ipify.org 2>/dev/null)
+    if [[ -z "$IPV4" ]]; then
+        IPV4=$(curl -s4m5 https://api.ip.sb/ip 2>/dev/null)
+    fi
+
+    IPV6=$(curl -s6m5 https://api64.ipify.org 2>/dev/null)
+    if [[ -z "$IPV6" ]]; then
+        IPV6=$(curl -s6m5 https://api.ip.sb/ip 2>/dev/null)
+    fi
+
+    if [[ ! "$IPV4" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        IPV4=""
+    fi
+    if [[ "$IPV6" != *:* ]]; then
+        IPV6=""
+    fi
 }
 
 resolve_domain_ips() {
     local domain="$1"
-    local ips=""
+    local raw="" ips=""
     if command -v getent >/dev/null 2>&1; then
-        ips=$(getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
+        raw=$(getent ahosts "$domain" 2>/dev/null)
+        if [[ -n "$raw" ]]; then
+            ips=$(awk '!seen[$1]++ {printf "%s ", $1}' <<< "$raw")
+        fi
     fi
     if [[ -z "$ips" ]] && command -v dig >/dev/null 2>&1; then
-        ips="$(dig @1.1.1.1 +time=2 +short A "$domain" 2>/dev/null) $(dig @1.1.1.1 +time=2 +short AAAA "$domain" 2>/dev/null)"
+        local d4 d6
+        d4=$(dig @1.1.1.1 +time=2 +short A "$domain" 2>/dev/null)
+        d6=$(dig @1.1.1.1 +time=2 +short AAAA "$domain" 2>/dev/null)
+        ips="${d4}${d6}"
     fi
     printf '%s' "$ips"
 }
@@ -212,20 +255,23 @@ EOF
 
 get_local_core_version() {
     if [[ -x "$BIN_PATH" ]]; then
-        local v
-        v=$("$BIN_PATH" version 2>/dev/null | awk '/^Version:/{print $2; exit}')
+        local out v=""
+        out=$("$BIN_PATH" version 2>/dev/null)
+        v=$(awk '/^Version:/{print $2; exit}' <<< "$out")
         if [[ -z "$v" ]]; then
-            v=$("$BIN_PATH" version 2>/dev/null | grep -Eo 'v[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n1)
+            local matches
+            matches=$(grep -Eo 'v[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' <<< "$out")
+            IFS= read -r v <<< "$matches"
         fi
         echo "$v"
     fi
 }
 
 get_latest_core_version() {
-    local tag
-    tag=$(curl -fsSL --connect-timeout 8 -m 15 "https://api.github.com/repos/HyNetworks/hysteria/releases/latest" 2>/dev/null \
-        | grep -m1 '"tag_name"' \
-        | sed -E 's/.*"tag_name":\s*"([^"]+)".*/\1/')
+    local json line tag
+    json=$(curl -fsSL --connect-timeout 8 -m 15 "https://api.github.com/repos/HyNetworks/hysteria/releases/latest" 2>/dev/null)
+    line=$(grep -m1 '"tag_name"' <<< "$json")
+    tag=$(sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/' <<< "$line")
     echo "${tag#app/}"
 }
 
@@ -254,14 +300,18 @@ save_firewall() {
         netfilter-persistent save >/dev/null 2>&1 || true
     elif [[ -d /etc/sysconfig ]] && command -v iptables-save >/dev/null 2>&1; then
         iptables-save > /etc/sysconfig/iptables 2>/dev/null || true
-        command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save > /etc/sysconfig/ip6tables 2>/dev/null || true
+        if command -v ip6tables-save >/dev/null 2>&1; then
+            ip6tables-save > /etc/sysconfig/ip6tables 2>/dev/null || true
+        fi
     fi
 }
 
 cleanup_legacy_nat_rules() {
     local tool
     for tool in iptables ip6tables; do
-        command -v "$tool" >/dev/null 2>&1 || continue
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            continue
+        fi
         $tool -t nat -D PREROUTING -j HY2_PREROUTING 2>/dev/null || true
         $tool -t nat -F HY2_PREROUTING 2>/dev/null \vert{}\vert{} true$tool -t nat -X HY2_PREROUTING 2>/dev/null || true
     done
@@ -271,8 +321,12 @@ close_firewall_port() {
     local old_port="$1"
     [[ -z "$old_port" ]] && return 0
 
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw delete allow "${old_port}/udp" >/dev/null 2>&1 || true
+    if command -v ufw >/dev/null 2>&1; then
+        local ufw_st
+        ufw_st=$(ufw status 2>/dev/null)
+        if grep -q "Status: active" <<< "$ufw_st"; then
+            ufw delete allow "${old_port}/udp" >/dev/null 2>&1 || true
+        fi
     elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         firewall-cmd --permanent --remove-port="${old_port}/udp" >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true
@@ -285,7 +339,9 @@ clean_all_firewall_rules() {
 
     local tool
     for tool in iptables ip6tables; do
-        command -v "$tool" >/dev/null 2>&1 || continue
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            continue
+        fi
         $tool -D INPUT -j HY2_INPUT 2>/dev/null || true
         $tool -F HY2_INPUT 2>/dev/null \vert{}\vert{} true$tool -X HY2_INPUT 2>/dev/null || true
     done
@@ -303,8 +359,13 @@ apply_firewall_rules() {
 
     local tool
     for tool in iptables ip6tables; do
-        command -v "$tool" >/dev/null 2>&1 || continue
-        $tool -N HY2_INPUT 2>/dev/null \vert{}\vert{} true$tool -C INPUT -j HY2_INPUT 2>/dev/null || $tool -I INPUT 1 -j HY2_INPUT 2>/dev/null \vert{}\vert{} true$tool -F HY2_INPUT 2>/dev/null || true
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            continue
+        fi
+        $tool -N HY2_INPUT 2>/dev/null || true
+        if ! $tool -C INPUT -j HY2_INPUT 2>/dev/null; then$tool -I INPUT 1 -j HY2_INPUT 2>/dev/null || true
+        fi
+        $tool -F HY2_INPUT 2>/dev/null || true
 
         $tool -A HY2_INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
         if [[ "$cert_mode" == "acme" ]]; then
@@ -316,11 +377,15 @@ apply_firewall_rules() {
         close_firewall_port "$old_port"
     fi
 
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw allow "${port}/udp" >/dev/null 2>&1 || true
-        if [[ "$cert_mode" == "acme" ]]; then
-            ufw allow 80/tcp >/dev/null 2>&1 || true
-            ufw allow 443/tcp >/dev/null 2>&1 || true
+    if command -v ufw >/dev/null 2>&1; then
+        local ufw_st
+        ufw_st=$(ufw status 2>/dev/null)
+        if grep -q "Status: active" <<< "$ufw_st"; then
+            ufw allow "${port}/udp" >/dev/null 2>&1 || true
+            if [[ "$cert_mode" == "acme" ]]; then
+                ufw allow 80/tcp >/dev/null 2>&1 || true
+                ufw allow 443/tcp >/dev/null 2>&1 || true
+            fi
         fi
     elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1 || true
@@ -370,7 +435,10 @@ install_or_upgrade_core() {
         aarch64|arm64)  hy_arch="arm64" ;;
         armv7l)         hy_arch="arm" ;;
         s390x)          hy_arch="s390x" ;;
-        *) red "错误: 官方未提供针对架构 (${arch}) 的预编译核心！" && return 1 ;;
+        *)
+            red "错误: 官方未提供针对架构 (${arch}) 的预编译核心！"
+            return 1
+            ;;
     esac
 
     local sources=(
@@ -575,57 +643,3 @@ rebuild_configs() {
             proxy_names+=("Hy2-IPv6")
             echo "  - name: Hy2-IPv6"
             echo "    type: hysteria2"
-            echo "    server: \"${IPV6}\""
-            echo "    port: ${HY_PORT}"
-            echo "    password: \"${esc_pwd}\""
-            echo "    sni: \"${esc_domain}\""
-            echo "    skip-cert-verify: ${insecure_bool}"
-            echo "hysteria2://${enc_pwd}@[${IPV6}]:${HY_PORT}/?sni=${HY_DOMAIN}${insecure_query}#Hy2-IPv6" > "${CLIENT_DIR}/url_v6.txt"
-        fi
-
-        echo ""
-        echo "proxy-groups:"
-        echo "  - name: PROXY"
-        echo "    type: select"
-        echo "    proxies:"
-        local name
-        for name in "${proxy_names[@]}"; do
-            echo "      - ${name}"
-        done
-        echo "      - DIRECT"
-        echo ""
-        echo "rules:"
-        echo "  - GEOIP,CN,DIRECT"
-        echo "  - MATCH,PROXY"
-    } > "${CLIENT_DIR}/clash-meta.yaml"
-
-    apply_firewall_rules "$old_port"
-}
-
-restart_and_verify() {
-    systemctl enable hysteria-server.service >/dev/null 2>&1
-    systemctl restart hysteria-server.service
-    sleep 2
-
-    if ! systemctl is-active --quiet hysteria-server.service; then
-        red "Hysteria 2 服务启动失败！最近 15 行日志如下："
-        journalctl -u hysteria-server.service -n 15 --no-pager
-        return 1
-    fi
-
-    if [[ -n "${HY_PORT:-}" ]] && is_udp_port_listening "$HY_PORT"; then
-        green "Hysteria 2 服务运行正常，已实测监听 UDP ${HY_PORT}！"
-    else
-        yellow "Hysteria 2 进程已启动，请运行 ss -ulnp | grep hysteria 复核监听状态。"
-    fi
-    return 0
-}
-
-# -------------------- 交互式参数配置 (全循环校验) --------------------
-
-prompt_cert() {
-    echo ""
-    green "=================================================="
-    green " 配置 TLS 证书"
-    green "=================================================="
-    echo -e " ${GREEN}1.${PLAIN} 自签证书 (免域名
