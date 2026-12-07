@@ -1,7 +1,8 @@
 #!/bin/bash
 
 # ==========================================================
-# Hysteria 2 极速轻量稳定版部署与管理脚本 (单端口默认 / 可选原生跳跃 & CF DNS-01)
+# Hysteria 2 极速轻量稳定版部署与管理脚本
+# (全系 Debian / Ubuntu / CentOS 7-9 / Rocky / Alma 兼容)
 # 官方核心: https://github.com/HyNetworks/hysteria
 # 脚本源码: https://github.com/stepanouyang/hy2
 # 自定义源: https://ouy.cc.cd
@@ -10,7 +11,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="3.2.0"
+SCRIPT_VERSION="3.2.1"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -71,11 +72,34 @@ detect_system() {
     fi
 }
 
+get_systemd_version() {
+    local v=""
+    v=$(systemctl --version 2>/dev/null | awk 'NR==1{print $2}' | tr -cd '0-9')
+    echo "$v"
+}
+
+fix_selinux_contexts() {
+    command -v getenforce >/dev/null 2>&1 || return 0
+    local mode=""
+    mode=$(getenforce 2>/dev/null || true)
+    [[ "${mode,,}" == "disabled" || -z "$mode" ]] && return 0
+
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -RF "$BIN_PATH" "$CONF_DIR" "$SERVICE_FILE" \
+            "$AUTO_UPDATE_SERVICE" "$AUTO_UPDATE_TIMER" >/dev/null 2>&1 || true
+    elif command -v chcon >/dev/null 2>&1; then
+        [[ -f "$BIN_PATH" ]] && chcon -t bin_t "$BIN_PATH" >/dev/null 2>&1 || true
+        [[ -f "$SERVICE_FILE" ]] && chcon -t systemd_unit_file_t "$SERVICE_FILE" >/dev/null 2>&1 || true
+        [[ -f "$AUTO_UPDATE_SERVICE" ]] && chcon -t systemd_unit_file_t "$AUTO_UPDATE_SERVICE" >/dev/null 2>&1 || true
+        [[ -f "$AUTO_UPDATE_TIMER" ]] && chcon -t systemd_unit_file_t "$AUTO_UPDATE_TIMER" >/dev/null 2>&1 || true
+    fi
+}
+
 PKG_UPDATED=0
 pkg_update() {
     [[ $PKG_UPDATED -eq 1 ]] && return 0
     case "$PKG_MGR" in
-        apt) apt-get update -qq ;;
+        apt) apt-get update -qq || true ;;
         dnf) dnf makecache -q >/dev/null 2>&1 || true ;;
         yum) yum makecache -q >/dev/null 2>&1 || true ;;
     esac
@@ -214,6 +238,7 @@ get_hopping_backend_name() {
     fi
 }
 
+# 兼容 CentOS 7 (iproute2-ss130716，无 -H 选项) 与新版 iproute2
 is_udp_port_in_use() {
     local p="$1"
     local ignore_port="${2:-}"
@@ -221,12 +246,16 @@ is_udp_port_in_use() {
     if [[ -n "$ignore_port" && "$p" == "$ignore_port" ]]; then
         return 1
     fi
-    list=$(ss -H -ulnp 2>/dev/null)
-    awk -v port="$p" '{
-        addr = ($1 == "udp" ? $5 : $4)
-        n = split(addr, a, ":")
-        if (a[n] == port) found = 1
-    } END { exit !found }' <<< "$list"
+    list=$(ss -ulnp 2>/dev/null)
+    awk -v port="$p" '
+        NR == 1 && ($1 == "State" || $1 == "Netid") { next }
+        {
+            addr = ($1 == "udp" || $1 == "tcp" ? $5 : $4)
+            n = split(addr, a, ":")
+            if (a[n] == port) found = 1
+        }
+        END { exit !found }
+    ' <<< "$list"
 }
 
 find_udp_conflict_in_range() {
@@ -234,40 +263,51 @@ find_udp_conflict_in_range() {
     local end_p="$2"
     local ignore_port="${3:-}"
     local list
-    list=$(ss -H -ulnp 2>/dev/null)
-    awk -v s="$start_p" -v e="$end_p" -v ig="$ignore_port" '{
-        addr = ($1 == "udp" ? $5 : $4)
-        n = split(addr, a, ":")
-        if (a[n] ~ /^[0-9]+$/) {
-            p = a[n] + 0
-            if (p >= s && p <= e && (ig == "" || p != ig + 0)) {
-                print p
-                exit
+    list=$(ss -ulnp 2>/dev/null)
+    awk -v s="$start_p" -v e="$end_p" -v ig="$ignore_port" '
+        NR == 1 && ($1 == "State" || $1 == "Netid") { next }
+        {
+            addr = ($1 == "udp" || $1 == "tcp" ? $5 : $4)
+            n = split(addr, a, ":")
+            if (a[n] ~ /^[0-9]+$/) {
+                p = a[n] + 0
+                if (p >= s && p <= e && (ig == "" || p != ig + 0)) {
+                    print p
+                    exit
+                }
             }
         }
-    }' <<< "$list"
+    ' <<< "$list"
 }
 
 is_tcp_port_in_use() {
     local p="$1"
     local list
-    list=$(ss -H -tlnp 2>/dev/null)
-    awk -v port="$p" '{
-        addr = ($1 == "tcp" ? $5 : $4)
-        n = split(addr, a, ":")
-        if (a[n] == port) found = 1
-    } END { exit !found }' <<< "$list"
+    list=$(ss -tlnp 2>/dev/null)
+    awk -v port="$p" '
+        NR == 1 && ($1 == "State" || $1 == "Netid") { next }
+        {
+            addr = ($1 == "udp" || $1 == "tcp" ? $5 : $4)
+            n = split(addr, a, ":")
+            if (a[n] == port) found = 1
+        }
+        END { exit !found }
+    ' <<< "$list"
 }
 
 is_udp_port_listening() {
     local p="$1"
     local list
-    list=$(ss -H -ulnp 2>/dev/null)
-    awk -v port="$p" '{
-        addr = ($1 == "udp" ? $5 : $4)
-        n = split(addr, a, ":")
-        if (a[n] == port) found = 1
-    } END { exit !found }' <<< "$list"
+    list=$(ss -ulnp 2>/dev/null)
+    awk -v port="$p" '
+        NR == 1 && ($1 == "State" || $1 == "Netid") { next }
+        {
+            addr = ($1 == "udp" || $1 == "tcp" ? $5 : $4)
+            n = split(addr, a, ":")
+            if (a[n] == port) found = 1
+        }
+        END { exit !found }
+    ' <<< "$list"
 }
 
 pick_random_free_port() {
@@ -386,7 +426,7 @@ resolve_domain_ips() {
     printf '%s' "$ips"
 }
 
-# 严格对齐官方文档的内核网络调优 (仅提升 rmem_max/wmem_max + 落地段 TCP BBR)
+# 严格对齐官方文档的内核网络调优 (仅提升 rmem_max/wmem_max + 支持时自动开 BBR)
 optimize_network_kernel() {
     local bbr_block=""
     if [[ -r /proc/sys/net/ipv4/tcp_available_congestion_control ]]; then
@@ -435,6 +475,7 @@ fix_conf_permissions() {
     [[ -f "${CONF_DIR}/cert.crt" ]] && chmod 644 "${CONF_DIR}/cert.crt" 2>/dev/null || true
     [[ -f "${CONF_DIR}/custom.key" ]] && chmod 600 "${CONF_DIR}/custom.key" 2>/dev/null || true
     [[ -f "${CONF_DIR}/custom.crt" ]] && chmod 644 "${CONF_DIR}/custom.crt" 2>/dev/null || true
+    fix_selinux_contexts
 }
 
 # -------------------- 版本与状态查询 --------------------
@@ -499,7 +540,7 @@ get_auto_update_status_text() {
     fi
 }
 
-# -------------------- 防火墙管理 (单端口 / 范围按需放行 + nftables 感知) --------------------
+# -------------------- 防火墙管理 (UFW / Firewalld / iptables / nftables) --------------------
 
 save_firewall() {
     if command -v netfilter-persistent >/dev/null 2>&1; then
@@ -665,7 +706,7 @@ apply_firewall_rules() {
 
         if [[ $need_save -eq 1 ]]; then
             if ! save_firewall; then
-                yellow "注意: 已通过 iptables 放行 ${display_udp}，但未检测到 netfilter-persistent；VPS 重启后规则可能丢失，建议安装 iptables-persistent 或启用 UFW。"
+                yellow "注意: 已通过 iptables 放行 ${display_udp}，但未检测到持久化组件；VPS 重启后规则可能丢失，建议启用 firewalld / UFW 或安装 iptables-persistent。"
             fi
         elif nftables_has_standalone_input_drop; then
             yellow "注意: 检测到系统启用了独立 nftables 入站丢弃策略，请确认已在 nftables 中放行 ${display_udp}$([[ $need_acme_tcp -eq 1 ]] && echo " 及 TCP 80/443")。"
@@ -673,16 +714,57 @@ apply_firewall_rules() {
     fi
 }
 
-# -------------------- 核心安装、AVX 检测与 SHA-256 校验 --------------------
+# -------------------- 核心安装、AVX 检测、SHA-256 校验与 systemd 兼容 --------------------
 
 write_systemd_service() {
     ensure_service_user
     mkdir -p "$CONF_DIR" "$ACME_DIR"
 
+    local sd_ver=""
+    sd_ver=$(get_systemd_version)
+    local legacy_sd=0
+    if [[ "$sd_ver" =~ ^[0-9]+$ ]] && (( sd_ver < 229 )); then
+        legacy_sd=1
+    fi
+
+    # 判断当前配置是否需要底层特权能力 (端口 <1024、ACME HTTP/TLS、原生端口跳跃)
+    local need_priv=0
+    if [[ "${HY_HOP_ENABLE:-0}" == "1" ]]; then
+        need_priv=1
+    elif [[ -n "${HY_PORT:-}" ]] && is_valid_port "$HY_PORT" && (( HY_PORT < 1024 )); then
+        need_priv=1
+    elif [[ "${HY_CERT_MODE:-}" == "acme" && "${HY_ACME_TYPE:-auto}" != "dns" ]]; then
+        need_priv=1
+    fi
+
     local run_user_lines=""
-    if id -u "$SERVICE_USER" >/dev/null 2>&1; then
-        run_user_lines="User=${SERVICE_USER}
+    local cap_lines=""
+    local nnp_line="NoNewPrivileges=true"
+
+    if [[ $legacy_sd -eq 1 ]]; then
+        # CentOS 7 (systemd 219 / 内核 3.10) 不支持 AmbientCapabilities
+        if [[ $need_priv -eq 1 ]]; then
+            run_user_lines=""
+            cap_lines=""
+            nnp_line=""
+            yellow "兼容提示: 检测到旧版 systemd (${sd_ver})，当前配置需要特权端口或端口跳跃，已自动切换为 root 运行服务。"
+        else
+            if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+                run_user_lines="User=${SERVICE_USER}
 Group=${SERVICE_USER}"
+            fi
+            cap_lines=""
+        fi
+    else
+        # 现代 systemd (>= 229): 严格按需授予最小权限
+        if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+            run_user_lines="User=${SERVICE_USER}
+Group=${SERVICE_USER}"
+        fi
+        local caps="CAP_NET_BIND_SERVICE"
+        [[ "${HY_HOP_ENABLE:-0}" == "1" ]] && caps="CAP_NET_BIND_SERVICE CAP_NET_ADMIN"
+        cap_lines="CapabilityBoundingSet=${caps}
+AmbientCapabilities=${caps}"
     fi
 
     # 虚拟机/物理机适当提高调度优先级，容器环境自动跳过防止权限报错
@@ -693,40 +775,34 @@ Group=${SERVICE_USER}"
         fi
     fi
 
-    # 动态最小权限：单端口仅 CAP_NET_BIND_SERVICE；启用原生端口跳跃时按官方文档追加 CAP_NET_ADMIN
-    local caps="CAP_NET_BIND_SERVICE"
-    if [[ "${HY_HOP_ENABLE:-0}" == "1" ]]; then
-        caps="CAP_NET_BIND_SERVICE CAP_NET_ADMIN"
-    fi
-
     rm -f /lib/systemd/system/hysteria-server.service \
           /lib/systemd/system/hysteria-server@.service \
           /etc/systemd/system/hysteria-server@.service
 
-    cat > "$SERVICE_FILE" << EOF
-[Unit]
-Description=Hysteria 2 Server Service
-After=network-online.target
-Wants=network-online.target
+    {
+        echo "[Unit]"
+        echo "Description=Hysteria 2 Server Service"
+        echo "After=network-online.target"
+        echo "Wants=network-online.target"
+        echo ""
+        echo "[Service]"
+        echo "Type=simple"
+        [[ -n "$run_user_lines" ]] && echo "$run_user_lines"
+        echo "ExecStart=${BIN_PATH} server -c ${CONF_FILE}"
+        echo "WorkingDirectory=${CONF_DIR}"
+        echo "Environment=HYSTERIA_LOG_LEVEL=info"
+        echo "Environment=HYSTERIA_ACME_DIR=${ACME_DIR}"
+        [[ -n "$cap_lines" ]] && echo "$cap_lines"
+        [[ -n "$nnp_line" ]] && echo "$nnp_line"
+        echo "LimitNOFILE=1048576"
+        [[ -n "$nice_line" ]] && echo "$nice_line"
+        echo "Restart=on-failure"
+        echo "RestartSec=3s"
+        echo ""
+        echo "[Install]"
+        echo "WantedBy=multi-user.target"
+    } > "$SERVICE_FILE"
 
-[Service]
-Type=simple
-${run_user_lines}
-ExecStart=${BIN_PATH} server -c ${CONF_FILE}
-WorkingDirectory=${CONF_DIR}
-Environment=HYSTERIA_LOG_LEVEL=info
-Environment=HYSTERIA_ACME_DIR=${ACME_DIR}
-CapabilityBoundingSet=${caps}
-AmbientCapabilities=${caps}
-NoNewPrivileges=true
-LimitNOFILE=1048576
-${nice_line}
-Restart=on-failure
-RestartSec=3s
-
-[Install]
-WantedBy=multi-user.target
-EOF
     fix_conf_permissions
     systemctl daemon-reload
 }
@@ -868,6 +944,7 @@ install_or_upgrade_core() {
     else
         mv -f "$tmp_bin" "$BIN_PATH"
         chmod 755 "$BIN_PATH"
+        fix_selinux_contexts
     fi
 
     if [[ $ok -ne 1 ]]; then
@@ -952,8 +1029,13 @@ rebuild_configs() {
     HY_HOP_END="${HY_HOP_END:-}"
 
     if [[ "$HY_CERT_MODE" == "selfsigned" ]]; then
-        if [[ -z "${HY_PIN_SHA256:-}" && -s "${HY_CERT_PATH:-}" ]]; then
+        if [[ -s "${HY_CERT_PATH:-}" ]]; then
             HY_PIN_SHA256=$(get_cert_sha256_hex "$HY_CERT_PATH" || true)
+            if openssl x509 -in "$HY_CERT_PATH" -noout -text 2>/dev/null | grep -Fq "DNS:${HY_DOMAIN}"; then
+                HY_SELF_HAS_SAN="1"
+            else
+                HY_SELF_HAS_SAN="0"
+            fi
         fi
     else
         HY_PIN_SHA256=""
@@ -1041,7 +1123,7 @@ rebuild_configs() {
         fi
     } > "$CONF_FILE"
 
-    # 同步刷新 systemd 最小权限集与目录权限，再更新防火墙
+    # 同步刷新 systemd 最小权限集、SELinux 上下文与防火墙
     write_systemd_service
     apply_firewall_rules "$old_port" "$old_hop_end"
 
@@ -1229,8 +1311,8 @@ rebuild_configs() {
 }
 
 restart_and_verify() {
-    systemctl enable hysteria-server.service >/dev/null 2>&1
-    systemctl restart hysteria-server.service
+    systemctl enable hysteria-server.service >/dev/null 2>&1 || true
+    systemctl restart hysteria-server.service >/dev/null 2>&1 || true
     sleep 1
 
     if ! systemctl is-active --quiet hysteria-server.service; then
@@ -1238,8 +1320,21 @@ restart_and_verify() {
     fi
 
     if ! systemctl is-active --quiet hysteria-server.service; then
-        red "Hysteria 2 服务启动失败！最近 15 行日志如下："
+        red "Hysteria 2 服务启动失败！最近 15 行系统日志如下："
         journalctl -u hysteria-server.service -n 15 --no-pager
+
+        # 针对 CentOS 7 旧版 journald 易丢失短命进程 FATAL 行的问题，执行前台探测
+        if command -v timeout >/dev/null 2>&1 && [[ -x "$BIN_PATH" && -f "$CONF_FILE" ]]; then
+            echo ""
+            yellow "正在前台捕获真实退出报错 (最多 3 秒):"
+            local run_as_user=""
+            run_as_user=$(awk -F= '/^User=/{print $2; exit}' "$SERVICE_FILE" 2>/dev/null)
+            if [[ -n "$run_as_user" ]] && id -u "$run_as_user" >/dev/null 2>&1; then
+                timeout 3 su -s /bin/sh "$run_as_user" -c '"$1" server -c "$2"' -- "$BIN_PATH" "$CONF_FILE" 2>&1 | tail -n 15 || true
+            else
+                timeout 3 "$BIN_PATH" server -c "$CONF_FILE" 2>&1 | tail -n 15 || true
+            fi
+        fi
         return 1
     fi
 
@@ -1259,31 +1354,75 @@ restart_and_verify() {
     return 0
 }
 
-# -------------------- 自签证书与自定义证书处理 --------------------
+# -------------------- 自签证书 (全版本 OpenSSL 1.0.2 ~ 3.x 兼容) --------------------
 
 generate_selfsigned_cert() {
     local sni_input="$1"
     mkdir -p "$CONF_DIR"
     rm -f "${CONF_DIR}/private.key" "${CONF_DIR}/cert.crt"
 
-    local has_san="1"
-    if ! openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-        -keyout "${CONF_DIR}/private.key" \
+    # 1. 强制使用 named_curve 编码 ECDSA 私钥，彻底避免 OpenSSL 1.0.2 的 explicit 参数被 Go 拒绝
+    if ! openssl ecparam -name prime256v1 -param_enc named_curve -genkey -noout \
+        -out "${CONF_DIR}/private.key" >/dev/null 2>&1; then
+        openssl genpkey -algorithm EC \
+            -pkeyopt ec_paramgen_curve:prime256v1 \
+            -pkeyopt ec_param_enc:named_curve \
+            -out "${CONF_DIR}/private.key" >/dev/null 2>&1
+    fi
+
+    if [[ ! -s "${CONF_DIR}/private.key" ]]; then
+        red "自签私钥生成失败，请检查 openssl 是否正常！"
+        return 1
+    fi
+
+    # 2. 优先使用 -addext (OpenSSL 1.1.1+/3.x)；失败则用临时配置兼容 OpenSSL 1.0.2 生成 DNS SAN；最后无 SAN 兜底
+    if ! openssl req -new -x509 \
+        -key "${CONF_DIR}/private.key" \
         -out "${CONF_DIR}/cert.crt" \
         -subj "/CN=${sni_input}" \
         -addext "subjectAltName=DNS:${sni_input}" \
         -days 3650 >/dev/null 2>&1; then
-        has_san="0"
-        openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-            -keyout "${CONF_DIR}/private.key" \
+
+        local tmp_cnf="/tmp/hy2_san.$$.cnf"
+        cat > "$tmp_cnf" << EOF
+[req]
+distinguished_name = req_distinguished_name
+x509_extensions = v3_req
+prompt = no
+
+[req_distinguished_name]
+CN = ${sni_input}
+
+[v3_req]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:${sni_input}
+EOF
+        if ! openssl req -new -x509 \
+            -key "${CONF_DIR}/private.key" \
             -out "${CONF_DIR}/cert.crt" \
-            -subj "/CN=${sni_input}" \
-            -days 3650 >/dev/null 2>&1
+            -days 3650 \
+            -config "$tmp_cnf" \
+            -extensions v3_req >/dev/null 2>&1; then
+            openssl req -new -x509 \
+                -key "${CONF_DIR}/private.key" \
+                -out "${CONF_DIR}/cert.crt" \
+                -subj "/CN=${sni_input}" \
+                -days 3650 >/dev/null 2>&1
+        fi
+        rm -f "$tmp_cnf"
     fi
 
-    if [[ ! -s "${CONF_DIR}/cert.crt" || ! -s "${CONF_DIR}/private.key" ]]; then
+    if [[ ! -s "${CONF_DIR}/cert.crt" ]]; then
         red "自签证书生成失败，请检查 openssl 是否正常！"
         return 1
+    fi
+
+    # 3. 实测验证证书是否包含目标 DNS SAN，决定是否需要 sniGuard: disable
+    local has_san="0"
+    if openssl x509 -in "${CONF_DIR}/cert.crt" -noout -text 2>/dev/null | grep -Fq "DNS:${sni_input}"; then
+        has_san="1"
     fi
 
     HY_CERT_MODE="selfsigned"
@@ -1353,7 +1492,7 @@ prompt_cert() {
                 sni_input=$(sanitize_domain "${sni_input:-www.bing.com}")
                 [[ -z "$sni_input" ]] && sni_input="www.bing.com"
                 generate_selfsigned_cert "$sni_input" || return 1
-                green "已生成 ECDSA 自签证书 (SNI: ${HY_DOMAIN} / pinSHA256 已自动绑定)"
+                green "已生成 ECDSA 自签证书 (SNI: ${HY_DOMAIN} / DNS SAN: $([[ "$HY_SELF_HAS_SAN" == "1" ]] && echo "已写入" || echo "回退免校验") / pinSHA256 已自动绑定)"
                 break
                 ;;
             2)
@@ -1723,7 +1862,6 @@ action_auto_install() {
         [[ "${HY_HOP_ENABLE:-0}" == "1" ]] && prev_hop_end="${HY_HOP_END:-}"
     fi
 
-    # 重置状态防止旧配置污染本次无人值守部署
     HY_HOP_ENABLE="0"
     HY_HOP_END=""
     HY_ACME_TYPE="auto"
@@ -1873,7 +2011,8 @@ action_health_check() {
     local status_str pid="" rss_kb="" rss_mb="N/A" cpu_pct="N/A" run_user="N/A" uptime_str="N/A"
     status_str=$(get_service_status_text)
     if systemctl is-active --quiet hysteria-server.service 2>/dev/null; then
-        pid=$(systemctl show -p MainPID --value hysteria-server.service 2>/dev/null)
+        # 兼容 systemd 219 (CentOS 7 不支持 --value)
+        pid=$(systemctl show -p MainPID hysteria-server.service 2>/dev/null | cut -d= -f2)
         if [[ -n "$pid" && "$pid" != "0" ]]; then
             read -r run_user cpu_pct rss_kb <<< "$(ps -p "$pid" -o user=,%cpu=,rss= 2>/dev/null)"
             if [[ "$rss_kb" =~ ^[0-9]+$ ]]; then
@@ -1940,13 +2079,13 @@ action_health_check() {
 
     local fw_info="未启用本机拦截防火墙 (直通)"
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        if [[ -n "$ufw_check" ]] && ufw status 2>/dev/null | grep -Eq "(^| )${ufw_check}"; then
+        if [[ -n "$ufw_check" ]] && ufw status 2>/dev/null | grep -Eq "(^|[[:space:]])${ufw_check}([[:space:]]|$)"; then
             fw_info="UFW 活跃，已放行 ${ufw_check}"
         else
             fw_info="UFW 活跃，但未找到 ${ufw_check:-?} 放行记录！"
         fi
     elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-        if [[ -n "$fwd_check" ]] && firewall-cmd --list-ports 2>/dev/null | grep -qw "$fwd_check"; then
+        if [[ -n "$fwd_check" ]] && firewall-cmd --list-ports 2>/dev/null | grep -Eq "(^|[[:space:]])${fwd_check}([[:space:]]|$)"; then
             fw_info="Firewalld 活跃，已放行 ${fwd_check}"
         else
             fw_info="Firewalld 活跃，但未找到 ${fwd_check:-?} 放行记录！"
@@ -2046,7 +2185,6 @@ print_qr_if_requested() {
     local can_qr=0
     local qr_mode=""
 
-    # 启用端口跳跃时优先使用 qrencode 输出含 mport 兼容格式的链接
     if [[ "${HY_HOP_ENABLE:-0}" == "1" ]] && command -v qrencode >/dev/null 2>&1 && [[ -f "$qr_target" ]]; then
         can_qr=1
         qr_mode="qrencode"
@@ -2203,6 +2341,7 @@ core_check_and_upgrade() {
                 red "新内核启动异常，正在自动回滚至升级前版本 (${local_ver:-backup})..."
                 mv -f "$backup_bin" "$BIN_PATH"
                 chmod 755 "$BIN_PATH"
+                fix_selinux_contexts
                 systemctl restart hysteria-server.service >/dev/null 2>&1 || true
             fi
             return 1
@@ -2229,6 +2368,12 @@ enable_auto_update_timer() {
         return 1
     fi
 
+    local sd_ver="" delay_line="RandomizedDelaySec=1800"
+    sd_ver=$(get_systemd_version)
+    if [[ "$sd_ver" =~ ^[0-9]+$ ]] && (( sd_ver < 229 )); then
+        delay_line=""
+    fi
+
     cat > "$AUTO_UPDATE_SERVICE" << EOF
 [Unit]
 Description=Hysteria 2 Official Core Auto Sync
@@ -2240,25 +2385,29 @@ Type=oneshot
 ExecStart=/bin/bash ${SELF_PATH} --auto-update-core
 EOF
 
-    cat > "$AUTO_UPDATE_TIMER" << EOF
-[Unit]
-Description=Hysteria 2 Official Core Auto Sync Timer
+    {
+        echo "[Unit]"
+        echo "Description=Hysteria 2 Official Core Auto Sync Timer"
+        echo ""
+        echo "[Timer]"
+        echo "OnCalendar=${on_calendar}"
+        [[ -n "$delay_line" ]] && echo "$delay_line"
+        echo "Persistent=true"
+        echo ""
+        echo "[Install]"
+        echo "WantedBy=timers.target"
+    } > "$AUTO_UPDATE_TIMER"
 
-[Timer]
-OnCalendar=${on_calendar}
-RandomizedDelaySec=1800
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
+    fix_selinux_contexts
     systemctl daemon-reload
-    systemctl enable --now hysteria-update.timer >/dev/null 2>&1
+    systemctl enable hysteria-update.timer >/dev/null 2>&1 || true
+    systemctl start hysteria-update.timer >/dev/null 2>&1 || true
     green "已开启自动与官方保持同步更新 (${desc_text} 静默检查官方 Release，严格校验 SHA-256 并在异常时自动回滚)。"
 }
 
 disable_auto_update_timer() {
-    systemctl disable --now hysteria-update.timer >/dev/null 2>&1 || true
+    systemctl stop hysteria-update.timer >/dev/null 2>&1 || true
+    systemctl disable hysteria-update.timer >/dev/null 2>&1 || true
     rm -f "$AUTO_UPDATE_SERVICE" "$AUTO_UPDATE_TIMER"
     systemctl daemon-reload
     yellow "已关闭自动与官方同步更新定时器。"
@@ -2272,8 +2421,8 @@ action_auto_sync_menu() {
 
         echo ""
         cyan "--- 自动与官方保持同步更新 [内核: ${cur_ver} / 状态: $(get_auto_update_status_text)] ---"
-        echo -e " ${GREEN}1.${PLAIN} 开启【每日】自动同步官方最新版 (每天 04:00 随机延迟检查并安全热更新)"
-        echo -e " ${GREEN}2.${PLAIN} 开启【每周】自动同步官方最新版 (每周日 04:00 随机延迟检查并安全热更新)"
+        echo -e " ${GREEN}1.${PLAIN} 开启【每日】自动同步官方最新版 (每天 04:00 检查并安全热更新)"
+        echo -e " ${GREEN}2.${PLAIN} 开启【每周】自动同步官方最新版 (每周日 04:00 检查并安全热更新)"
         echo -e " ${GREEN}3.${PLAIN} 立即执行一次严格同步测试 (校验 SHA-256 + 异常自动回滚)"
         echo -e " ${GREEN}4.${PLAIN} 查看下次触发时间与最近同步日志"
         echo -e " ${GREEN}5.${PLAIN} 关闭自动同步更新"
