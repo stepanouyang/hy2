@@ -82,7 +82,7 @@ fix_selinux_contexts() {
     command -v getenforce >/dev/null 2>&1 || return 0
     local mode=""
     mode=$(getenforce 2>/dev/null || true)
-    [[ "${mode,,}" == "disabled" \vert{}\vert{} -z "$mode" ]] && return 0
+    [[ "${mode,,}" == "disabled" || -z "$mode" ]] && return 0
 
     if command -v restorecon >/dev/null 2>&1; then
         restorecon -RF "$BIN_PATH" "$CONF_DIR" "$SERVICE_FILE" \
@@ -151,13 +151,14 @@ persist_self_script() {
             [[ "$disk_ver" != "$SCRIPT_VERSION" ]] && need_fetch=1
         fi
 
-        if [[ $need_fetch -eq 1 ]] && command -v curl >/dev/null 2>&1; then local tmp_self="/tmp/hy2.self.$$"
+        if [[ $need_fetch -eq 1 ]] && command -v curl >/dev/null 2>&1; then
+            local tmp_self="/tmp/hy2.self.$$"
             local ts
             ts=$(date +%s)
             if curl -fsSL --connect-timeout 6 -m 15 "${SCRIPT_CUSTOM_URL}?t=${ts}" -o "$tmp_self" 2>/dev/null \
                 || curl -fsSL --connect-timeout 6 -m 15 "${SCRIPT_RAW_URL}?t=${ts}" -o "$tmp_self" 2>/dev/null; then
                 sed -i 's/\r$//' "$tmp_self" 2>/dev/null || true
-                if head -n 1 "$tmp_self" \vert{} grep -q '^#!/bin/bash' && bash -n "$tmp_self" 2>/dev/null; then
+                if head -n 1 "$tmp_self" | grep -q '^#!/bin/bash' && bash -n "$tmp_self" 2>/dev/null; then
                     mv -f "$tmp_self" "$SELF_PATH"
                 else
                     rm -f "$tmp_self"
@@ -366,7 +367,8 @@ get_public_ips() {
         has_v6=1
     fi
 
-    local f4="/tmp/hy2_ip4.$$" local f6="/tmp/hy2_ip6.$$"
+    local f4="/tmp/hy2_ip4.$$"
+    local f6="/tmp/hy2_ip6.$$"
     local pid4="" pid6=""
 
     if [[ $has_v4 -eq 1 ]]; then
@@ -419,7 +421,7 @@ resolve_domain_ips() {
         local d4 d6
         d4=$(dig @1.1.1.1 +time=2 +short A "$domain" 2>/dev/null)
         d6=$(dig @1.1.1.1 +time=2 +short AAAA "$domain" 2>/dev/null)
-        ips="${d4}${d6}"
+        ips="${d4} ${d6}"
     fi
     printf '%s' "$ips"
 }
@@ -1360,4 +1362,1337 @@ generate_selfsigned_cert() {
     rm -f "${CONF_DIR}/private.key" "${CONF_DIR}/cert.crt"
 
     # 1. 强制使用 named_curve 编码 ECDSA 私钥，彻底避免 OpenSSL 1.0.2 的 explicit 参数被 Go 拒绝
-    if
+    if ! openssl ecparam -name prime256v1 -param_enc named_curve -genkey -noout \
+        -out "${CONF_DIR}/private.key" >/dev/null 2>&1; then
+        openssl genpkey -algorithm EC \
+            -pkeyopt ec_paramgen_curve:prime256v1 \
+            -pkeyopt ec_param_enc:named_curve \
+            -out "${CONF_DIR}/private.key" >/dev/null 2>&1
+    fi
+
+    if [[ ! -s "${CONF_DIR}/private.key" ]]; then
+        red "自签私钥生成失败，请检查 openssl 是否正常！"
+        return 1
+    fi
+
+    # 2. 优先使用 -addext (OpenSSL 1.1.1+/3.x)；失败则用临时配置兼容 OpenSSL 1.0.2 生成 DNS SAN；最后无 SAN 兜底
+    if ! openssl req -new -x509 \
+        -key "${CONF_DIR}/private.key" \
+        -out "${CONF_DIR}/cert.crt" \
+        -subj "/CN=${sni_input}" \
+        -addext "subjectAltName=DNS:${sni_input}" \
+        -days 3650 >/dev/null 2>&1; then
+
+        local tmp_cnf="/tmp/hy2_san.$$.cnf"
+        cat > "$tmp_cnf" << EOF
+[req]
+distinguished_name = req_distinguished_name
+x509_extensions = v3_req
+prompt = no
+
+[req_distinguished_name]
+CN = ${sni_input}
+
+[v3_req]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:${sni_input}
+EOF
+        if ! openssl req -new -x509 \
+            -key "${CONF_DIR}/private.key" \
+            -out "${CONF_DIR}/cert.crt" \
+            -days 3650 \
+            -config "$tmp_cnf" \
+            -extensions v3_req >/dev/null 2>&1; then
+            openssl req -new -x509 \
+                -key "${CONF_DIR}/private.key" \
+                -out "${CONF_DIR}/cert.crt" \
+                -subj "/CN=${sni_input}" \
+                -days 3650 >/dev/null 2>&1
+        fi
+        rm -f "$tmp_cnf"
+    fi
+
+    if [[ ! -s "${CONF_DIR}/cert.crt" ]]; then
+        red "自签证书生成失败，请检查 openssl 是否正常！"
+        return 1
+    fi
+
+    # 3. 实测验证证书是否包含目标 DNS SAN，决定是否需要 sniGuard: disable
+    local has_san="0"
+    if openssl x509 -in "${CONF_DIR}/cert.crt" -noout -text 2>/dev/null | grep -Fq "DNS:${sni_input}"; then
+        has_san="1"
+    fi
+
+    HY_CERT_MODE="selfsigned"
+    HY_DOMAIN="$sni_input"
+    HY_ACME_EMAIL=""
+    HY_ACME_TYPE="auto"
+    HY_CF_API_TOKEN=""
+    HY_CERT_PATH="${CONF_DIR}/cert.crt"
+    HY_KEY_PATH="${CONF_DIR}/private.key"
+    HY_SELF_HAS_SAN="$has_san"
+    HY_PIN_SHA256=$(get_cert_sha256_hex "${CONF_DIR}/cert.crt" || true)
+    fix_conf_permissions
+    return 0
+}
+
+# 兼容低权限 hysteria 用户读取自定义证书：安全位置传参校验 + 续期提醒
+bind_custom_cert() {
+    local cp="$1"
+    local kp="$2"
+    local dom="$3"
+
+    HY_CERT_MODE="custom"
+    HY_DOMAIN="$dom"
+    HY_ACME_EMAIL=""
+    HY_ACME_TYPE="auto"
+    HY_CF_API_TOKEN=""
+    HY_PIN_SHA256=""
+
+    if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+        if ! su -s /bin/sh "$SERVICE_USER" -c 'test -r "$1" && test -r "$2"' -- "$cp" "$kp" 2>/dev/null; then
+            mkdir -p "$CONF_DIR"
+            cp -f "$cp" "${CONF_DIR}/custom.crt"
+            cp -f "$kp" "${CONF_DIR}/custom.key"
+            HY_CERT_PATH="${CONF_DIR}/custom.crt"
+            HY_KEY_PATH="${CONF_DIR}/custom.key"
+            fix_conf_permissions
+            yellow "已将自定义证书复制至 ${CONF_DIR}/ 以供低权限用户读取。"
+            yellow "重要提示: 若原证书由 certbot/acme.sh 自动续期，请务必在续期钩子中同步覆盖 ${CONF_DIR}/custom.crt 与 custom.key、修正属主并重启 hysteria-server！"
+            return 0
+        fi
+    fi
+
+    HY_CERT_PATH="$cp"
+    HY_KEY_PATH="$kp"
+    return 0
+}
+
+# -------------------- 交互式参数配置 --------------------
+
+prompt_cert() {
+    echo ""
+    green "=================================================="
+    green " 配置 TLS 证书"
+    green "=================================================="
+    echo -e " ${GREEN}1.${PLAIN} 自签证书 (免域名，ECDSA + pinSHA256 防劫持，默认 SNI: www.bing.com)"
+    echo -e " ${GREEN}2.${PLAIN} Hysteria 2 官方原生 ACME 自动签发 (推荐，支持 HTTP/TLS 或 Cloudflare DNS-01)"
+    echo -e " ${GREEN}3.${PLAIN} 自定义已有证书路径"
+
+    local choice
+    while true; do
+        read -rp "请选择证书方式 [1-3] (回车默认 1): " choice </dev/tty
+        [[ -z "$choice" ]] && choice=1
+        case "$choice" in
+            1)
+                local sni_input
+                read -rp "请输入自签证书 SNI 域名 (回车默认 www.bing.com): " sni_input </dev/tty
+                sni_input=$(sanitize_domain "${sni_input:-www.bing.com}")
+                [[ -z "$sni_input" ]] && sni_input="www.bing.com"
+                generate_selfsigned_cert "$sni_input" || return 1
+                green "已生成 ECDSA 自签证书 (SNI: ${HY_DOMAIN} / DNS SAN: $([[ "$HY_SELF_HAS_SAN" == "1" ]] && echo "已写入" || echo "回退免校验") / pinSHA256 已自动绑定)"
+                break
+                ;;
+            2)
+                echo ""
+                echo -e " ${GREEN}1.${PLAIN} 默认 HTTP/TLS 验证 (自动签发，需临时使用 TCP 80 或 443 端口)"
+                echo -e " ${GREEN}2.${PLAIN} Cloudflare DNS-01 API 验证 (免占 80/443，适合已装 Nginx/建站面板的服务器)"
+                local acme_mode=""
+                while true; do
+                    read -rp "请选择 ACME 验证方式 [1-2] (回车默认 1): " acme_mode </dev/tty
+                    [[ -z "$acme_mode" ]] && acme_mode="1"
+                    [[ "$acme_mode" == "1" || "$acme_mode" == "2" ]] && break
+                    red "无效选项，请输入 1 或 2！"
+                done
+
+                get_public_ips 0
+                local dom email ca_opt cf_tok resolved confirm ip_matched
+                while true; do
+                    if [[ "$acme_mode" == "2" ]]; then
+                        read -rp "请输入托管在 Cloudflare 的具体子域名 (如 hy2.example.com，不支持通配符 *): " dom </dev/tty
+                    else
+                        read -rp "请输入已解析到本机的域名: " dom </dev/tty
+                    fi
+                    dom=$(sanitize_domain "$dom")
+                    if [[ -z "$dom" || "$dom" != *.* ]]; then
+                        red "域名格式无效，请重新输入！"
+                        continue
+                    fi
+                    if [[ "$dom" == *"*"* ]]; then
+                        red "请填写具体域名 (如 hy2.example.com)，暂不支持通配符域名！"
+                        continue
+                    fi
+
+                    resolved=$(resolve_domain_ips "$dom")
+                    ip_matched=0
+                    [[ -n "$IPV4" && "$resolved" == *"$IPV4"* ]] && ip_matched=1
+                    [[ -n "$IPV6" && "$resolved" == *"$IPV6"* ]] && ip_matched=1
+                    if [[ $ip_matched -eq 1 ]]; then
+                        green "域名解析校验通过: ${dom} -> ${resolved}"
+                        break
+                    else
+                        if [[ "$acme_mode" == "2" ]]; then
+                            yellow "提示: 域名 ${dom} 当前解析 (${resolved:-无}) 与本机公网 IP (${IPV4:-无} / ${IPV6:-无}) 不一致。DNS-01 证书可正常签发，但请确保后续添加 A/AAAA 记录指向本机以便客户端连接。"
+                        else
+                            yellow "警告: 域名 ${dom} 当前解析结果 (${resolved:-无}) 与本机公网 IP (${IPV4:-无} / ${IPV6:-无}) 不一致。"
+                        fi
+                        read -rp "是否继续使用该域名？[y/N]: " confirm </dev/tty
+                        [[ "${confirm,,}" == "y" ]] && break
+                    fi
+                done
+
+                if [[ "$acme_mode" == "1" ]]; then
+                    if is_tcp_port_in_use 80 && is_tcp_port_in_use 443; then
+                        yellow "提示: 检测到 TCP 80 与 443 均已被占用，HTTP/TLS 验证可能会失败，建议改用 Cloudflare DNS-01！"
+                    fi
+                    HY_ACME_TYPE="auto"
+                    HY_CF_API_TOKEN=""
+                else
+                    yellow "提示: 请提供仅具备目标域名 [Zone - DNS - Edit] 权限的 Cloudflare API Token (切勿使用 Global API Key)。"
+                    while true; do
+                        read -rp "请输入 Cloudflare API Token: " cf_tok </dev/tty
+                        cf_tok=$(printf '%s' "$cf_tok" | tr -d ' \t\r\n')
+                        if [[ -n "$cf_tok" ]]; then
+                            break
+                        fi
+                        red "Cloudflare API Token 不能为空，请重新输入！"
+                    done
+                    HY_ACME_TYPE="dns"
+                    HY_CF_API_TOKEN="$cf_tok"
+                fi
+
+                read -rp "请输入 ACME 通知邮箱 (回车自动生成): " email </dev/tty
+                [[ -z "$email" ]] && email="admin@${dom}"
+
+                read -rp "请选择 ACME 签发机构 [1=letsencrypt(默认) / 2=zerossl]: " ca_opt </dev/tty
+                if [[ "$ca_opt" == "2" ]]; then
+                    HY_ACME_CA="zerossl"
+                else
+                    HY_ACME_CA="letsencrypt"
+                fi
+
+                HY_CERT_MODE="acme"
+                HY_DOMAIN="$dom"
+                HY_ACME_EMAIL="$email"
+                HY_CERT_PATH=""
+                HY_KEY_PATH=""
+                HY_PIN_SHA256=""
+                if [[ "$HY_ACME_TYPE" == "dns" ]]; then
+                    green "已配置 Cloudflare DNS-01 ACME 证书模式 (域名: ${HY_DOMAIN} / CA: ${HY_ACME_CA} / Token: $(mask_secret "$HY_CF_API_TOKEN"))"
+                else
+                    green "已配置官方原生 ACME 证书模式 (域名: ${HY_DOMAIN} / CA: ${HY_ACME_CA})"
+                fi
+                break
+                ;;
+            3)
+                local cp kp dom
+                while true; do
+                    read -rp "请输入证书公钥 (.crt/.pem) 绝对路径: " cp </dev/tty
+                    [[ -s "$cp" ]] && break
+                    red "文件不存在或为空，请重新输入！"
+                done
+                while true; do
+                    read -rp "请输入证书私钥 (.key) 绝对路径: " kp </dev/tty
+                    [[ -s "$kp" ]] && break
+                    red "文件不存在或为空，请重新输入！"
+                done
+                while true; do
+                    read -rp "请输入证书对应的域名: " dom </dev/tty
+                    dom=$(sanitize_domain "$dom")
+                    [[ -n "$dom" && "$dom" == *.* && "$dom" != *"*"* ]] && break
+                    red "域名格式无效，请重新输入！"
+                done
+
+                bind_custom_cert "$cp" "$kp" "$dom"
+                green "已绑定自定义证书 (域名: ${HY_DOMAIN})"
+                break
+                ;;
+            *)
+                red "无效选项，请输入 1、2 或 3！"
+                ;;
+        esac
+    done
+}
+
+prompt_port() {
+    local old_port="${1:-${HY_PORT:-}}"
+    local old_hop_end="${2:-${HY_HOP_END:-}}"
+    echo ""
+    green "=================================================="
+    green " 配置 Hysteria 2 监听端口 (默认极简单端口 / 可选原生端口跳跃)"
+    green "=================================================="
+    if [[ -n "$old_port" ]]; then
+        if [[ -n "$old_hop_end" ]]; then
+            echo -e " 当前配置: ${YELLOW}UDP ${old_port}-${old_hop_end} (原生端口跳跃)${PLAIN}"
+        else
+            echo -e " 当前配置: ${YELLOW}UDP ${old_port} (单端口)${PLAIN}"
+        fi
+    fi
+
+    local p
+    while true; do
+        read -rp "请输入监听端口 [1-65535] (回车自动分配随机空闲端口): " p </dev/tty
+        if [[ -z "$p" ]]; then
+            p=$(pick_random_free_port "$old_port" 10000 55000)
+            yellow "已自动分配空闲端口: ${p}"
+        fi
+        if ! is_valid_port "$p"; then
+            red "端口必须为 1-65535 之间的整数！"
+            continue
+        fi
+        if is_udp_port_in_use "$p" "$old_port"; then
+            red "UDP 端口 ${p} 已被其他程序占用，请更换！"
+            continue
+        fi
+        HY_PORT="$p"
+        break
+    done
+
+    local hop_choice
+    read -rp "是否启用官方原生端口跳跃 (listen 端口范围)? [y/N] (回车默认关闭，保持极简单端口): " hop_choice </dev/tty
+    if [[ "${hop_choice,,}" != "y" ]]; then
+        HY_HOP_ENABLE="0"
+        HY_HOP_END=""
+        green "监听端口已设置为: 单端口 UDP ${HY_PORT}"
+        return 0
+    fi
+
+    if ! has_hopping_backend; then
+        red "当前系统未检测到 nft 或 iptables，无法启用原生端口跳跃，已自动回退为单端口 UDP ${HY_PORT}！"
+        HY_HOP_ENABLE="0"
+        HY_HOP_END=""
+        return 0
+    fi
+
+    if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt -c >/dev/null 2>&1; then
+        yellow "提示: 检测到容器环境，若宿主机限制 CAP_NET_ADMIN 或 netfilter 规则写入，原生端口跳跃可能启动失败。"
+    fi
+
+    if (( HY_PORT < 10000 || HY_PORT >= 65535 )); then
+        yellow "安全约束: 为避免跳跃转发劫持低端口系统 UDP 服务，原生端口跳跃起始端口需位于 10000-65534。"
+        local start_p
+        while true; do
+            read -rp "请输入跳跃起始端口 [10000-65534] (回车自动分配): " start_p </dev/tty
+            if [[ -z "$start_p" ]]; then
+                start_p=$(pick_random_free_port "$old_port" 20000 45000)
+                yellow "已自动分配起始端口: ${start_p}"
+            fi
+            if ! is_valid_port "$start_p" || (( start_p < 10000 || start_p >= 65535 )); then
+                red "起始端口必须为 10000-65534 之间的整数！"
+                continue
+            fi
+            if is_udp_port_in_use "$start_p" "$old_port"; then
+                red "UDP 端口 ${start_p} 已被占用，请更换！"
+                continue
+            fi
+            HY_PORT="$start_p"
+            break
+        done
+    fi
+
+    local default_end=$(( HY_PORT + 10000 ))
+    (( default_end > 65535 )) && default_end=65535
+
+    local end_p conflict_p force_range
+    while true; do
+        read -rp "请输入跳跃结束端口 [$((HY_PORT + 1))-65535] (回车默认 ${default_end}): " end_p </dev/tty
+        [[ -z "$end_p" ]] && end_p="$default_end"
+        if ! is_valid_port "$end_p" || (( end_p <= HY_PORT )); then
+            red "结束端口必须为 $((HY_PORT + 1))-65535 之间的整数！"
+            continue
+        fi
+        conflict_p=$(find_udp_conflict_in_range "$HY_PORT" "$end_p" "$old_port")
+        if [[ -n "$conflict_p" ]]; then
+            yellow "警告: 范围 ${HY_PORT}-${end_p} 内检测到已有本机程序监听 UDP ${conflict_p}，启用跳跃将重定向该端口流量！"
+            read -rp "是否仍强制使用该范围？[y/N]: " force_range </dev/tty
+            [[ "${force_range,,}" != "y" ]] && continue
+        fi
+        HY_HOP_ENABLE="1"
+        HY_HOP_END="$end_p"
+        break
+    done
+
+    green "已启用官方原生端口跳跃: UDP ${HY_PORT}-${HY_HOP_END} (内核实听 ${HY_PORT}，由 $(get_hopping_backend_name) 自动重定向)"
+}
+
+prompt_pwd() {
+    echo ""
+    green "=================================================="
+    green " 配置连接认证密码"
+    green "=================================================="
+    local pwd
+    read -rp "请输入认证密码 (回车随机生成 24 位强密码): " pwd </dev/tty
+    if [[ -z "$pwd" ]]; then
+        pwd=$(openssl rand -hex 12)
+    fi
+    HY_AUTH_PWD="$pwd"
+    green "认证密码已设置为: ${HY_AUTH_PWD}"
+}
+
+prompt_masq() {
+    echo ""
+    green "=================================================="
+    green " 配置 HTTP/3 流量伪装站点"
+    green "=================================================="
+    if [[ "${HY_OBFS_ENABLE:-0}" == "1" ]]; then
+        yellow "提示: 当前已开启 Salamander 混淆，按官方文档此时 HTTP/3 伪装不生效；保存后将在关闭混淆时自动启用。"
+    fi
+    local site
+    while true; do
+        read -rp "请输入伪装目标域名 (回车默认 www.bing.com): " site </dev/tty
+        site=$(sanitize_domain "${site:-www.bing.com}")
+        if [[ -n "$site" && "$site" == *.* ]]; then
+            HY_MASQ_SITE="$site"
+            green "伪装目标已设置为: https://${HY_MASQ_SITE}"
+            break
+        fi
+        red "域名格式无效，请重新输入！"
+    done
+}
+
+prompt_obfs() {
+    echo ""
+    green "=================================================="
+    green " 配置 Salamander 流量混淆 (对抗精准 QUIC 识别)"
+    green "=================================================="
+    echo -e " 当前状态: $([[ "${HY_OBFS_ENABLE:-0}" == "1" ]] && echo -e "${GREEN}已开启 (密码: ${HY_OBFS_PWD})${PLAIN}" || echo -e "${YELLOW}已关闭 (默认，纯标准 HTTP/3 伪装)${PLAIN}")"
+    echo -e " ${GREEN}1.${PLAIN} 关闭 Salamander 混淆 (默认，启用标准 HTTP/3 伪装)"
+    echo -e " ${GREEN}2.${PLAIN} 开启 Salamander 混淆 (适合 QUIC 握手被精准拦截的网络，开启后将自动停用 HTTP/3 伪装)"
+
+    local choice opwd
+    while true; do
+        read -rp "请选择 [1-2]: " choice </dev/tty
+        case "$choice" in
+            1)
+                HY_OBFS_ENABLE="0"
+                HY_OBFS_PWD=""
+                yellow "已关闭 Salamander 混淆，已恢复 HTTP/3 伪装。"
+                break
+                ;;
+            2)
+                read -rp "请输入混淆密码 (回车随机生成 24 位强密码): " opwd </dev/tty
+                [[ -z "$opwd" ]] && opwd=$(openssl rand -hex 12)
+                HY_OBFS_ENABLE="1"
+                HY_OBFS_PWD="$opwd"
+                green "已开启 Salamander 混淆，密码: ${HY_OBFS_PWD}"
+                break
+                ;;
+            *)
+                red "无效选项，请输入 1 或 2！"
+                ;;
+        esac
+    done
+}
+
+# -------------------- 核心功能模块 --------------------
+
+action_install() {
+    local has_meta=0
+    local prev_port="" prev_hop_enable="0" prev_hop_end="" prev_pwd=""
+    local reuse_port_pwd=0
+
+    # 1. 已安装拦截：展示状态与链接，默认取消防止误覆盖
+    if [[ -x "$BIN_PATH" && ( -f "$CONF_FILE" || -f "$META_FILE" ) ]]; then
+        local cur_ver=""
+        cur_ver=$(get_local_core_version)
+        [[ -z "$cur_ver" ]] && cur_ver="未知"
+
+        if load_meta 2>/dev/null && [[ -n "${HY_PORT:-}" ]]; then
+            has_meta=1
+            prev_port="${HY_PORT:-}"
+            prev_hop_enable="${HY_HOP_ENABLE:-0}"
+            [[ "$prev_hop_enable" == "1" ]] && prev_hop_end="${HY_HOP_END:-}"
+            prev_pwd="${HY_AUTH_PWD:-}"
+        fi
+
+        echo ""
+        yellow "检测到当前 VPS 已安装 Hysteria 2 服务！"
+        echo -e " 服务状态 : $(get_service_status_text)   /   内核版本 : ${YELLOW}${cur_ver}${PLAIN}"
+
+        if [[ $has_meta -eq 1 ]]; then
+            action_show_conf 1
+        else
+            echo "--------------------------------------------------------------------------------"
+            echo -e " 配置文件 : ${CYAN}${CONF_FILE}${PLAIN} (未检测到本脚本元数据，可能由其他脚本安装)"
+            echo "--------------------------------------------------------------------------------"
+        fi
+
+        local reinstall_opt=""
+        read -rp "是否继续重新安装 / 覆盖部署？[y/N] (回车默认取消): " reinstall_opt </dev/tty
+        if [[ "${reinstall_opt,,}" != "y" ]]; then
+            green "已保留现有 Hysteria 2 服务，未做任何修改。"
+            return 0
+        fi
+
+        if [[ $has_meta -eq 1 && -n "$prev_port" && -n "$prev_pwd" ]]; then
+            local prev_port_desc="UDP ${prev_port}"
+            [[ "$prev_hop_enable" == "1" && -n "$prev_hop_end" ]] && prev_port_desc="UDP ${prev_port}-${prev_hop_end} (原生跳跃)"
+
+            local reuse_opt=""
+            read -rp "是否沿用原来的端口 (${prev_port_desc}) 和密码 (${prev_pwd})？[Y/n] (回车默认沿用): " reuse_opt </dev/tty
+            if [[ "${reuse_opt,,}" != "n" ]]; then
+                reuse_port_pwd=1
+            fi
+        fi
+    fi
+
+    # 2. 正常部署 / 覆盖重装流程
+    ensure_base_deps
+    persist_self_script || true
+
+    green "正在并发探测本机公网 IP..."
+    get_public_ips 1
+    if [[ -z "$IPV4" && -z "$IPV6" ]]; then
+        red "错误: 无法获取本机公网 IPv4 或 IPv6，请检查网络连接！"
+        return 1
+    fi
+
+    optimize_network_kernel
+    install_or_upgrade_core 0 || return 1
+
+    HY_PORT=""
+    HY_HOP_ENABLE="0"
+    HY_HOP_END=""
+    HY_AUTH_PWD=""
+    HY_OBFS_ENABLE="0"
+    HY_OBFS_PWD=""
+    HY_ACME_TYPE="auto"
+    HY_CF_API_TOKEN=""
+
+    prompt_cert || return 1
+
+    if [[ $reuse_port_pwd -eq 1 ]]; then
+        if ! systemctl is-active --quiet hysteria-server.service 2>/dev/null && is_udp_port_in_use "$prev_port"; then
+            yellow "警告: 原端口 UDP ${prev_port} 当前已被其他程序占用，无法直接沿用，请重新配置端口。"
+            prompt_port "$prev_port" "$prev_hop_end"
+        else
+            HY_PORT="$prev_port"
+            HY_HOP_ENABLE="$prev_hop_enable"
+            HY_HOP_END="$prev_hop_end"
+            if [[ "$HY_HOP_ENABLE" == "1" && -n "$HY_HOP_END" ]]; then
+                green "已沿用原端口配置: UDP ${HY_PORT}-${HY_HOP_END} (原生端口跳跃)"
+            else
+                green "已沿用原端口配置: UDP ${HY_PORT} (单端口)"
+            fi
+        fi
+        HY_AUTH_PWD="$prev_pwd"
+        green "已沿用原连接密码: ${HY_AUTH_PWD}"
+    else
+        prompt_port "$prev_port" "$prev_hop_end"
+        prompt_pwd
+    fi
+
+    prompt_masq
+
+    rebuild_configs "$prev_port" "$prev_hop_end"
+    persist_self_script || true
+    restart_and_verify && action_show_conf 0
+}
+
+# 无人值守 --auto 极速部署模式
+# 支持环境变量: HY_PORT, HY_HOP_RANGE(如20000-30000), HY_DOMAIN, HY_CF_TOKEN, HY_ACME_CA, HY_SNI, HY_EMAIL, HY_PASS, HY_MASQ, HY_OBFS, HY_AUTO_SYNC(daily/weekly)
+action_auto_install() {
+    local env_port="${HY_PORT:-}"
+    local env_hop_range="${HY_HOP_RANGE:-}"
+    local env_domain="${HY_DOMAIN:-}"
+    local env_cf_token="${HY_CF_TOKEN:-}"
+    local env_acme_ca="${HY_ACME_CA:-letsencrypt}"
+    local env_sni="${HY_SNI:-www.bing.com}"
+    local env_email="${HY_EMAIL:-}"
+    local env_pwd="${HY_PASS:-${HY_AUTH_PWD:-}}"
+    local env_masq="${HY_MASQ:-www.bing.com}"
+    local env_obfs="${HY_OBFS:-}"
+    local env_auto_sync="${HY_AUTO_SYNC:-}"
+
+    cyan "=================================================="
+    cyan " Hysteria 2 无人值守极速部署模式 (v${SCRIPT_VERSION})"
+    cyan "=================================================="
+
+    ensure_base_deps
+    persist_self_script || true
+
+    green "[1/4] 并发探测公网 IP 与网络调优..."
+    get_public_ips 1
+    if [[ -z "$IPV4" && -z "$IPV6" ]]; then
+        red "错误: 无法获取本机公网 IPv4 或 IPv6，部署中止！"
+        exit 1
+    fi
+    optimize_network_kernel
+
+    local prev_port="" prev_hop_end=""
+    if load_meta 2>/dev/null; then
+        prev_port="${HY_PORT:-}"
+        [[ "${HY_HOP_ENABLE:-0}" == "1" ]] && prev_hop_end="${HY_HOP_END:-}"
+    fi
+
+    HY_HOP_ENABLE="0"
+    HY_HOP_END=""
+    HY_ACME_TYPE="auto"
+    HY_CF_API_TOKEN=""
+    HY_OBFS_ENABLE="0"
+    HY_OBFS_PWD=""
+
+    green "[2/4] 下载并校验 Hysteria 2 官方最新核心..."
+    install_or_upgrade_core 0 || exit 1
+
+    green "[3/4] 自动生成证书与节点配置..."
+    if [[ -n "$env_domain" ]]; then
+        env_domain=$(sanitize_domain "$env_domain")
+        if [[ -z "$env_domain" || "$env_domain" != *.* || "$env_domain" == *"*"* ]]; then
+            red "错误: 环境变量 HY_DOMAIN (${env_domain}) 无效或包含通配符！"
+            exit 1
+        fi
+        HY_CERT_MODE="acme"
+        HY_DOMAIN="$env_domain"
+        HY_ACME_EMAIL="${env_email:-admin@${env_domain}}"
+        [[ "${env_acme_ca,,}" == "zerossl" ]] && HY_ACME_CA="zerossl" || HY_ACME_CA="letsencrypt"
+        if [[ -n "$env_cf_token" ]]; then
+            HY_ACME_TYPE="dns"
+            HY_CF_API_TOKEN=$(printf '%s' "$env_cf_token" | tr -d ' \t\r\n')
+        else
+            HY_ACME_TYPE="auto"
+            HY_CF_API_TOKEN=""
+        fi
+        HY_CERT_PATH=""
+        HY_KEY_PATH=""
+        HY_PIN_SHA256=""
+    else
+        env_sni=$(sanitize_domain "$env_sni")
+        [[ -z "$env_sni" ]] && env_sni="www.bing.com"
+        generate_selfsigned_cert "$env_sni" || exit 1
+    fi
+
+    if [[ -n "$env_hop_range" ]]; then
+        if ! has_hopping_backend; then
+            red "错误: 当前系统缺失 nft/iptables，无法启用 HY_HOP_RANGE (${env_hop_range})！"
+            exit 1
+        fi
+        if [[ ! "$env_hop_range" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            red "错误: HY_HOP_RANGE 格式无效，应为 起始端口-结束端口 (如 20000-30000)！"
+            exit 1
+        fi
+        local h_start="${BASH_REMATCH[1]}"
+        local h_end="${BASH_REMATCH[2]}"
+        if ! is_valid_port "$h_start" || ! is_valid_port "$h_end" || (( h_start < 10000 || h_end <= h_start )); then
+            red "错误: HY_HOP_RANGE (${env_hop_range}) 需满足 10000 <= 起始 < 结束 <= 65535！"
+            exit 1
+        fi
+        if is_udp_port_in_use "$h_start" "$prev_port"; then
+            red "错误: 跳跃起始端口 UDP ${h_start} 已被占用！"
+            exit 1
+        fi
+        HY_PORT="$h_start"
+        HY_HOP_ENABLE="1"
+        HY_HOP_END="$h_end"
+    elif [[ -n "$env_port" ]]; then
+        if ! is_valid_port "$env_port"; then
+            red "错误: 环境变量 HY_PORT (${env_port}) 无效！"
+            exit 1
+        fi
+        if is_udp_port_in_use "$env_port" "$prev_port"; then
+            red "错误: 指定端口 UDP ${env_port} 已被占用！"
+            exit 1
+        fi
+        HY_PORT="$env_port"
+    else
+        HY_PORT=$(pick_random_free_port "$prev_port" 10000 55000)
+    fi
+
+    if [[ -n "$env_pwd" ]]; then
+        HY_AUTH_PWD="$env_pwd"
+    else
+        HY_AUTH_PWD=$(openssl rand -hex 12)
+    fi
+
+    HY_MASQ_SITE=$(sanitize_domain "$env_masq")
+    [[ -z "$HY_MASQ_SITE" ]] && HY_MASQ_SITE="www.bing.com"
+
+    if [[ -n "$env_obfs" && "$env_obfs" != "0" && "${env_obfs,,}" != "false" ]]; then
+        HY_OBFS_ENABLE="1"
+        if [[ "$env_obfs" == "1" || "${env_obfs,,}" == "true" ]]; then
+            HY_OBFS_PWD=$(openssl rand -hex 12)
+        else
+            HY_OBFS_PWD="$env_obfs"
+        fi
+    else
+        HY_OBFS_ENABLE="0"
+        HY_OBFS_PWD=""
+    fi
+
+    rebuild_configs "$prev_port" "$prev_hop_end"
+    persist_self_script || true
+
+    case "${env_auto_sync,,}" in
+        daily)  enable_auto_update_timer daily || true ;;
+        weekly) enable_auto_update_timer weekly || true ;;
+    esac
+
+    green "[4/4] 启动服务并输出节点链接..."
+    restart_and_verify || exit 1
+    action_show_conf 1
+    green "后续随时输入 hy2 即可唤出管理菜单。"
+}
+
+action_quick_change_port() {
+    if ! load_meta; then
+        red "尚未安装或未检测到节点配置，请先执行选项 1 安装！"
+        return 1
+    fi
+
+    local old_port="$HY_PORT"
+    local old_hop_enable="${HY_HOP_ENABLE:-0}"
+    local old_hop_end=""
+    [[ "$old_hop_enable" == "1" ]] && old_hop_end="${HY_HOP_END:-}"
+
+    prompt_port "$old_port" "$old_hop_end"
+
+    if [[ "$HY_PORT" == "$old_port" && "${HY_HOP_ENABLE:-0}" == "$old_hop_enable" && "${HY_HOP_END:-}" == "$old_hop_end" ]]; then
+        yellow "端口与跳跃设置未发生变化，无需重启。"
+        return 0
+    fi
+
+    rebuild_configs "$old_port" "$old_hop_end"
+    if restart_and_verify; then
+        if [[ "${HY_HOP_ENABLE:-0}" == "1" ]]; then
+            green "已切换为原生端口跳跃 UDP ${HY_PORT}-${HY_HOP_END}，全部客户端配置与链接已同步更新！"
+            yellow "提示: 如 VPS 控制台开启了外部安全组，请同步放行 UDP ${HY_PORT}-${HY_HOP_END}。"
+        else
+            green "已切换为单端口 UDP ${HY_PORT}，全部客户端配置与链接已同步更新！"
+            yellow "提示: 如 VPS 控制台开启了外部安全组，请同步放行 UDP ${HY_PORT}。"
+        fi
+        action_show_conf 0
+    fi
+}
+
+# 一键体检功能
+action_health_check() {
+    echo ""
+    echo "================================================================================"
+    cyan " Hysteria 2 一键运行体检报告"
+    echo "================================================================================"
+
+    local status_str pid="" rss_kb="" rss_mb="N/A" cpu_pct="N/A" run_user="N/A" uptime_str="N/A"
+    status_str=$(get_service_status_text)
+    if systemctl is-active --quiet hysteria-server.service 2>/dev/null; then
+        pid=$(systemctl show -p MainPID hysteria-server.service 2>/dev/null | cut -d= -f2)
+        if [[ -n "$pid" && "$pid" != "0" ]]; then
+            read -r run_user cpu_pct rss_kb <<< "$(ps -p "$pid" -o user=,%cpu=,rss= 2>/dev/null)"
+            if [[ "$rss_kb" =~ ^[0-9]+$ ]]; then
+                rss_mb=$(awk -v kb="$rss_kb" 'BEGIN {printf "%.1f MB", kb/1024}')
+            fi
+            uptime_str=$(ps -p "$pid" -o etime= 2>/dev/null | awk '{$1=$1;print}')
+        fi
+    fi
+
+    local cur_ver
+    cur_ver=$(get_local_core_version)
+    [[ -z "$cur_ver" ]] && cur_ver="未安装"
+
+    echo -e " 1. 核心版本   : ${YELLOW}${cur_ver}${PLAIN}  |  自动同步: $(get_auto_update_status_text)"
+    echo -e " 2. 服务状态   : ${status_str} (PID: ${pid:-无} / 运行用户: ${run_user} / 已运行: ${uptime_str})"
+    echo -e " 3. 资源占用   : 内存 ${CYAN}${rss_mb}${PLAIN}  |  CPU ${CYAN}${cpu_pct}%${PLAIN}"
+
+    local ufw_check="" fwd_check="" udp_desc=""
+    if load_meta 2>/dev/null && [[ -n "${HY_PORT:-}" ]]; then
+        if [[ "${HY_HOP_ENABLE:-0}" == "1" && -n "${HY_HOP_END:-}" ]]; then
+            ufw_check="${HY_PORT}:${HY_HOP_END}/udp"
+            fwd_check="${HY_PORT}-${HY_HOP_END}/udp"
+            udp_desc="UDP ${HY_PORT}-${HY_HOP_END}"
+            if is_udp_port_listening "$HY_PORT"; then
+                echo -e " 4. 端口监听   : ${GREEN}正常监听 UDP ${HY_PORT}${PLAIN} (跳跃范围 ${HY_PORT}-${HY_HOP_END} / 后端: $(get_hopping_backend_name))"
+            else
+                echo -e " 4. 端口监听   : ${RED}未检测到起始端口 UDP ${HY_PORT} 监听！${PLAIN}"
+            fi
+        else
+            ufw_check="${HY_PORT}/udp"
+            fwd_check="${HY_PORT}/udp"
+            udp_desc="UDP ${HY_PORT}"
+            if is_udp_port_listening "$HY_PORT"; then
+                echo -e " 4. 端口监听   : ${GREEN}正常监听 UDP ${HY_PORT} (极简单端口)${PLAIN}"
+            else
+                echo -e " 4. 端口监听   : ${RED}未检测到 UDP ${HY_PORT} 监听！${PLAIN}"
+            fi
+        fi
+
+        local cert_detail=""
+        if [[ "$HY_CERT_MODE" == "selfsigned" ]]; then
+            cert_detail="${HY_DOMAIN} / $([[ -n "${HY_PIN_SHA256:-}" ]] && echo "pinSHA256 已启用" || echo "无 pinSHA256")"
+        elif [[ "$HY_CERT_MODE" == "acme" ]]; then
+            if [[ "${HY_ACME_TYPE:-auto}" == "dns" ]]; then
+                cert_detail="${HY_DOMAIN} / CF DNS-01 (${HY_ACME_CA})"
+            else
+                cert_detail="${HY_DOMAIN} / HTTP-TLS (${HY_ACME_CA})"
+            fi
+        else
+            cert_detail="${HY_DOMAIN} / 自定义证书"
+        fi
+        echo -e " 5. 证书与混淆 : 模式=${YELLOW}${HY_CERT_MODE}${PLAIN} (${cert_detail}) | Salamander=$([[ "${HY_OBFS_ENABLE:-0}" == "1" ]] && echo -e "${GREEN}开启${PLAIN}" || echo -e "${YELLOW}关闭${PLAIN}")"
+    else
+        echo -e " 4. 端口监听   : ${YELLOW}未找到配置元数据${PLAIN}"
+    fi
+
+    local rmem_max wmem_max cc qdisc
+    rmem_max=$(sysctl -n net.core.rmem_max 2>/dev/null || echo "N/A")
+    wmem_max=$(sysctl -n net.core.wmem_max 2>/dev/null || echo "N/A")
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "N/A")
+    qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "N/A")
+    echo -e " 6. UDP 缓冲区 : rmem_max=${CYAN}${rmem_max}${PLAIN} / wmem_max=${CYAN}${wmem_max}${PLAIN}"
+    echo -e " 7. TCP 拥塞   : 算法=${CYAN}${cc}${PLAIN} / 队列=${CYAN}${qdisc}${PLAIN}"
+
+    local fw_info="未启用本机拦截防火墙 (直通)"
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        if [[ -n "$ufw_check" ]] && ufw status 2>/dev/null | grep -Eq "(^|[[:space:]])${ufw_check}([[:space:]]|$)"; then
+            fw_info="UFW 活跃，已放行 ${ufw_check}"
+        else
+            fw_info="UFW 活跃，但未找到 ${ufw_check:-?} 放行记录！"
+        fi
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        if [[ -n "$fwd_check" ]] && firewall-cmd --list-ports 2>/dev/null | grep -Eq "(^|[[:space:]])${fwd_check}([[:space:]]|$)"; then
+            fw_info="Firewalld 活跃，已放行 ${fwd_check}"
+        else
+            fw_info="Firewalld 活跃，但未找到 ${fwd_check:-?} 放行记录！"
+        fi
+    elif command -v iptables >/dev/null 2>&1 && iptables -L HY2_INPUT >/dev/null 2>&1; then
+        fw_info="iptables 已启用 HY2_INPUT 放行链 (${udp_desc:-?})"
+    elif nftables_has_standalone_input_drop; then
+        fw_info="检测到独立 nftables 入站丢弃策略 (请确认已放行 ${udp_desc:-?})"
+    fi
+    echo -e " 8. 本机防火墙 : ${CYAN}${fw_info}${PLAIN}"
+    echo "================================================================================"
+}
+
+action_service_control() {
+    if [[ ! -x "$BIN_PATH" ]]; then
+        red "尚未安装 Hysteria 2！"
+        pause
+        return 1
+    fi
+    load_meta 2>/dev/null || true
+    while true; do
+        echo ""
+        cyan "--- 服务控制与体检 [当前状态: $(get_service_status_text)] ---"
+        echo -e " ${GREEN}1.${PLAIN} 启动服务"
+        echo -e " ${GREEN}2.${PLAIN} 停止服务"
+        echo -e " ${GREEN}3.${PLAIN} 重启服务并校验监听"
+        echo -e " ${GREEN}4.${PLAIN} 查看最近 30 条运行日志"
+        echo -e " ${GREEN}5.${PLAIN} 一键运行体检 (内存 / 端口 / 跳跃 / 缓冲区 / 防火墙)"
+        echo -e " ${GREEN}0.${PLAIN} 返回主菜单"
+        read -rp "请选择 [0-5]: " opt </dev/tty
+        case "$opt" in
+            1) systemctl start hysteria-server && green "已启动。" || red "启动失败！" ;;
+            2) systemctl stop hysteria-server && yellow "已停止。" ;;
+            3) restart_and_verify ;;
+            4) journalctl -u hysteria-server.service -n 30 --no-pager ;;
+            5) action_health_check ;;
+            0) break ;;
+            *) red "无效选项，请重新输入！" ;;
+        esac
+    done
+}
+
+action_modify_conf() {
+    if ! load_meta; then
+        red "未检测到配置元数据 (${META_FILE})，请先执行完整安装！"
+        pause
+        return 1
+    fi
+
+    while true; do
+        local obfs_label="关闭"
+        [[ "${HY_OBFS_ENABLE:-0}" == "1" ]] && obfs_label="开启"
+
+        local port_label="UDP ${HY_PORT} (单端口)"
+        [[ "${HY_HOP_ENABLE:-0}" == "1" && -n "${HY_HOP_END:-}" ]] && port_label="UDP ${HY_PORT}-${HY_HOP_END} (原生跳跃)"
+
+        local cert_label="${HY_CERT_MODE} / ${HY_DOMAIN}"
+        if [[ "$HY_CERT_MODE" == "acme" ]]; then
+            cert_label="acme($( [[ "${HY_ACME_TYPE:-auto}" == "dns" ]] && echo "CF-DNS01" || echo "HTTP/TLS" )) / ${HY_DOMAIN}"
+        fi
+
+        echo ""
+        cyan "--- 修改其他节点配置 (修改后自动同步服务端权限与客户端链接) ---"
+        echo -e " ${GREEN}1.${PLAIN} 监听端口与端口跳跃    (当前: ${YELLOW}${port_label}${PLAIN})"
+        echo -e " ${GREEN}2.${PLAIN} 修改认证密码          (当前: ${YELLOW}${HY_AUTH_PWD}${PLAIN})"
+        echo -e " ${GREEN}3.${PLAIN} 修改 TLS 证书模式     (当前: ${YELLOW}${cert_label}${PLAIN})"
+        echo -e " ${GREEN}4.${PLAIN} 修改 HTTP 伪装网站    (当前: ${YELLOW}${HY_MASQ_SITE}${PLAIN})"
+        echo -e " ${GREEN}5.${PLAIN} Salamander 流量混淆   (当前: ${YELLOW}${obfs_label}${PLAIN})"
+        echo -e " ${GREEN}0.${PLAIN} 返回主菜单"
+        read -rp "请选择 [0-5]: " opt </dev/tty
+
+        local changed=0
+        local old_port="$HY_PORT"
+        local old_hop_end=""
+        [[ "${HY_HOP_ENABLE:-0}" == "1" ]] && old_hop_end="${HY_HOP_END:-}"
+
+        case "$opt" in
+            1) prompt_port "$old_port" "$old_hop_end"; changed=1 ;;
+            2) prompt_pwd; changed=1 ;;
+            3) prompt_cert && changed=1 ;;
+            4) prompt_masq; changed=1 ;;
+            5) prompt_obfs; changed=1 ;;
+            0) break ;;
+            *) red "无效选项，请重新输入！" ;;
+        esac
+
+        if [[ $changed -eq 1 ]]; then
+            rebuild_configs "$old_port" "$old_hop_end"
+            restart_and_verify
+            green "服务端与所有客户端配置/分享链接已同步更新！"
+        fi
+    done
+}
+
+print_qr_if_requested() {
+    local qr_target="$1"
+    local can_qr=0
+    local qr_mode=""
+
+    if [[ "${HY_HOP_ENABLE:-0}" == "1" ]] && command -v qrencode >/dev/null 2>&1 && [[ -f "$qr_target" ]]; then
+        can_qr=1
+        qr_mode="qrencode"
+    elif [[ -x "$BIN_PATH" && -f "${CLIENT_DIR}/hy-client.yaml" ]] && "$BIN_PATH" share --help 2>&1 | grep -q -- '--qr'; then
+        can_qr=1
+        qr_mode="hysteria"
+    elif command -v qrencode >/dev/null 2>&1 && [[ -f "$qr_target" ]]; then
+        can_qr=1
+        qr_mode="qrencode"
+    fi
+
+    if [[ $can_qr -eq 1 ]]; then
+        local qr_opt
+        read -rp "是否在终端打印主节点二维码？[y/N]: " qr_opt </dev/tty
+        if [[ "${qr_opt,,}" == "y" ]]; then
+            if [[ "$qr_mode" == "hysteria" ]]; then
+                if [[ "${HY_HOP_ENABLE:-0}" == "1" ]]; then
+                    yellow "提示: 未安装 qrencode，以下二维码由官方 hysteria share 生成 (端口位为 :起-止 官方格式)；如扫码 App 报错请直接复制上方含 mport 的链接。"
+                fi
+                "$BIN_PATH" share -c "${CLIENT_DIR}/hy-client.yaml" --qr 2>/dev/null || true
+            else
+                qrencode -t ANSIUTF8 < "$qr_target"
+            fi
+        fi
+    fi
+}
+
+action_show_conf() {
+    local non_interactive="${1:-0}"
+    if ! load_meta; then
+        red "未找到节点配置，请先安装 Hysteria 2！"
+        return 1
+    fi
+
+    local mode_title="极简单端口模式"
+    [[ "${HY_HOP_ENABLE:-0}" == "1" && -n "${HY_HOP_END:-}" ]] && mode_title="官方原生端口跳跃模式"
+
+    echo ""
+    echo "================================================================================"
+    green " Hysteria 2 节点配置总览 (${mode_title})"
+    echo "================================================================================"
+    if [[ "$HY_CERT_MODE" == "acme" ]]; then
+        if [[ "${HY_ACME_TYPE:-auto}" == "dns" ]]; then
+            echo -e " 证书模式 : ${YELLOW}acme / Cloudflare DNS-01${PLAIN} (域名: ${HY_DOMAIN} / CA: ${HY_ACME_CA} / Token: $(mask_secret "$HY_CF_API_TOKEN"))"
+        else
+            echo -e " 证书模式 : ${YELLOW}acme / HTTP-TLS${PLAIN} (域名: ${HY_DOMAIN} / CA: ${HY_ACME_CA})"
+        fi
+    else
+        echo -e " 证书模式 : ${YELLOW}${HY_CERT_MODE}${PLAIN} (SNI/域名: ${HY_DOMAIN})"
+    fi
+
+    if [[ "$HY_CERT_MODE" == "selfsigned" && -n "${HY_PIN_SHA256:-}" ]]; then
+        echo -e " 证书指纹 : ${CYAN}${HY_PIN_SHA256}${PLAIN} (已写入 pinSHA256)"
+    fi
+
+    if [[ "${HY_HOP_ENABLE:-0}" == "1" && -n "${HY_HOP_END:-}" ]]; then
+        echo -e " 监听端口 : ${YELLOW}UDP ${HY_PORT}-${HY_HOP_END}${PLAIN} (内核实听 ${HY_PORT} / 原生端口跳跃)"
+    else
+        echo -e " 监听端口 : ${YELLOW}UDP ${HY_PORT}${PLAIN} (单端口)"
+    fi
+
+    echo -e " 连接密码 : ${YELLOW}${HY_AUTH_PWD}${PLAIN}"
+    if [[ "${HY_OBFS_ENABLE:-0}" == "1" ]]; then
+        echo -e " 流量混淆 : ${GREEN}Salamander 已开启${PLAIN} (密码: ${YELLOW}${HY_OBFS_PWD}${PLAIN})"
+        echo -e " 伪装站点 : ${YELLOW}已自动停用 (启用混淆时 HTTP/3 伪装不生效)${PLAIN}"
+    else
+        echo -e " 流量混淆 : ${YELLOW}未开启 (标准 HTTP/3 伪装)${PLAIN}"
+        echo -e " 伪装站点 : ${YELLOW}https://${HY_MASQ_SITE}${PLAIN}"
+    fi
+    echo "--------------------------------------------------------------------------------"
+    echo -e " 客户端配置路径:"
+    echo -e "  - 官方客户端 YAML : ${CYAN}${CLIENT_DIR}/hy-client.yaml${PLAIN}"
+    echo -e "  - Clash/Mihomo    : ${CYAN}${CLIENT_DIR}/clash-meta.yaml${PLAIN}"
+    echo "--------------------------------------------------------------------------------"
+    yellow "一键导入分享链接 (Shadowrocket / v2rayN / Nekoray / Clash / Happ / Karing):"
+    echo ""
+
+    if [[ -f "${CLIENT_DIR}/url_domain.txt" ]]; then
+        green "【域名节点 (推荐)】:"
+        cat "${CLIENT_DIR}/url_domain.txt"
+        echo ""
+    fi
+
+    if [[ -f "${CLIENT_DIR}/url_v4.txt" ]]; then
+        green "【IPv4 节点】:"
+        cat "${CLIENT_DIR}/url_v4.txt"
+        echo ""
+    fi
+
+    if [[ -f "${CLIENT_DIR}/url_v6.txt" ]]; then
+        green "【IPv6 节点】:"
+        cat "${CLIENT_DIR}/url_v6.txt"
+        echo ""
+    fi
+
+    if [[ "$non_interactive" != "1" ]]; then
+        local qr_target=""
+        [[ -f "${CLIENT_DIR}/url_domain.txt" ]] && qr_target="${CLIENT_DIR}/url_domain.txt"
+        [[ -z "$qr_target" && -f "${CLIENT_DIR}/url_v4.txt" ]] && qr_target="${CLIENT_DIR}/url_v4.txt"
+        [[ -z "$qr_target" && -f "${CLIENT_DIR}/url_v6.txt" ]] && qr_target="${CLIENT_DIR}/url_v6.txt"
+        [[ -n "$qr_target" ]] && print_qr_if_requested "$qr_target"
+    fi
+    echo "================================================================================"
+}
+
+# -------------------- 官方内核同步更新与自动回滚 --------------------
+
+core_check_and_upgrade() {
+    local silent="${1:-0}"
+    if [[ ! -x "$BIN_PATH" ]]; then
+        red "尚未安装 Hysteria 2，请先安装！"
+        return 1
+    fi
+
+    load_meta 2>/dev/null || true
+
+    local local_ver latest_ver
+    local_ver=$(get_local_core_version)
+    latest_ver=$(get_latest_core_version)
+
+    echo -e " 当前核心版本: ${YELLOW}${local_ver:-未知}${PLAIN}"
+    echo -e " 官方最新版本: ${GREEN}${latest_ver:-获取失败}${PLAIN}"
+
+    if [[ -z "$latest_ver" ]]; then
+        red "无法获取官方最新版本信息，已中止本次同步并保持当前内核运行。"
+        return 1
+    fi
+
+    if [[ -n "$local_ver" && "$local_ver" == "$latest_ver" ]]; then
+        green "当前版本 (${local_ver}) 已与官方最新版保持同步，无需重复更新。"
+        return 0
+    fi
+
+    if [[ "$silent" == "0" ]]; then
+        local confirm
+        read -rp "发现官方新版本 (${latest_ver})，是否立即热更新？[Y/n]: " confirm </dev/tty
+        [[ "${confirm,,}" == "n" ]] && return 0
+    fi
+
+    local was_active=0
+    systemctl is-active --quiet hysteria-server.service 2>/dev/null && was_active=1
+
+    local backup_bin="${BIN_PATH}.bak.$$"
+    cp -f "$BIN_PATH" "$backup_bin" 2>/dev/null || true
+
+    if ! install_or_upgrade_core "$silent"; then
+        rm -f "$backup_bin"
+        return 1
+    fi
+
+    if [[ $was_active -eq 1 || "$silent" == "0" ]]; then
+        if ! restart_and_verify; then
+            if [[ -x "$backup_bin" ]]; then
+                red "新内核启动异常，正在自动回滚至升级前版本 (${local_ver:-backup})..."
+                mv -f "$backup_bin" "$BIN_PATH"
+                chmod 755 "$BIN_PATH"
+                fix_selinux_contexts
+                systemctl restart hysteria-server.service >/dev/null 2>&1 || true
+            fi
+            return 1
+        fi
+    fi
+
+    rm -f "$backup_bin"
+    green "Hysteria 2 官方内核同步完成: ${local_ver:-unknown} -> ${latest_ver}"
+    return 0
+}
+
+enable_auto_update_timer() {
+    local cycle="${1:-weekly}"
+    local on_calendar="Sun *-*-* 04:00:00"
+    local desc_text="每周日凌晨 04:00 左右"
+
+    if [[ "$cycle" == "daily" ]]; then
+        on_calendar="*-*-* 04:00:00"
+        desc_text="每天凌晨 04:00 左右"
+    fi
+
+    if ! persist_self_script || [[ ! -f "$SELF_PATH" ]]; then
+        red "错误: 无法持久化本地脚本 (${SELF_PATH})，无法创建自动同步服务！"
+        return 1
+    fi
+
+    local sd_ver="" delay_line="RandomizedDelaySec=1800"
+    sd_ver=$(get_systemd_version)
+    if [[ "$sd_ver" =~ ^[0-9]+$ ]] && (( sd_ver < 229 )); then
+        delay_line=""
+    fi
+
+    cat > "$AUTO_UPDATE_SERVICE" << EOF
+[Unit]
+Description=Hysteria 2 Official Core Auto Sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash ${SELF_PATH} --auto-update-core
+EOF
+
+    {
+        echo "[Unit]"
+        echo "Description=Hysteria 2 Official Core Auto Sync Timer"
+        echo ""
+        echo "[Timer]"
+        echo "OnCalendar=${on_calendar}"
+        [[ -n "$delay_line" ]] && echo "$delay_line"
+        echo "Persistent=true"
+        echo ""
+        echo "[Install]"
+        echo "WantedBy=timers.target"
+    } > "$AUTO_UPDATE_TIMER"
+
+    fix_selinux_contexts
+    systemctl daemon-reload
+    systemctl enable hysteria-update.timer >/dev/null 2>&1 || true
+    systemctl start hysteria-update.timer >/dev/null 2>&1 || true
+    green "已开启自动与官方保持同步更新 (${desc_text} 静默检查官方 Release，严格校验 SHA-256 并在异常时自动回滚)。"
+}
+
+disable_auto_update_timer() {
+    systemctl stop hysteria-update.timer >/dev/null 2>&1 || true
+    systemctl disable hysteria-update.timer >/dev/null 2>&1 || true
+    rm -f "$AUTO_UPDATE_SERVICE" "$AUTO_UPDATE_TIMER"
+    systemctl daemon-reload
+    yellow "已关闭自动与官方同步更新定时器。"
+}
+
+action_auto_sync_menu() {
+    while true; do
+        local cur_ver
+        cur_ver=$(get_local_core_version)
+        [[ -z "$cur_ver" ]] && cur_ver="未安装"
+
+        echo ""
+        cyan "--- 自动与官方保持同步更新 [内核: ${cur_ver} / 状态: $(get_auto_update_status_text)] ---"
+        echo -e " ${GREEN}1.${PLAIN} 开启【每日】自动同步官方最新版 (每天 04:00 检查并安全热更新)"
+        echo -e " ${GREEN}2.${PLAIN} 开启【每周】自动同步官方最新版 (每周日 04:00 检查并安全热更新)"
+        echo -e " ${GREEN}3.${PLAIN} 立即执行一次严格同步测试 (校验 SHA-256 + 异常自动回滚)"
+        echo -e " ${GREEN}4.${PLAIN} 查看下次触发时间与最近同步日志"
+        echo -e " ${GREEN}5.${PLAIN} 关闭自动同步更新"
+        echo -e " ${GREEN}0.${PLAIN} 返回主菜单"
+        read -rp "请选择 [0-5]: " opt </dev/tty
+        case "$opt" in
+            1) enable_auto_update_timer daily ;;
+            2) enable_auto_update_timer weekly ;;
+            3) core_check_and_upgrade 1 ;;
+            4)
+                echo ""
+                cyan "[定时器状态]"
+                systemctl list-timers --all hysteria-update.timer --no-pager 2>/dev/null || yellow "定时器未启用。"
+                echo ""
+                cyan "[最近 25 条同步日志]"
+                journalctl -u hysteria-update.service -n 25 --no-pager 2>/dev/null || yellow "暂无历史同步日志。"
+                ;;
+            5) disable_auto_update_timer ;;
+            0) break ;;
+            *) red "无效选项，请重新输入！" ;;
+        esac
+    done
+}
+
+# -------------------- 脚本自身更新 (主源 ouy.cc.cd + 备用 GitHub Raw) --------------------
+
+action_self_update() {
+    green "正在检查管理脚本更新 (主源: ${SCRIPT_CUSTOM_URL})..."
+    local tmp_script="/tmp/hysteria.sh.new.$$"
+    local ts
+    ts=$(date +%s)
+    local fetched=0
+
+    if curl -fsSL --connect-timeout 8 -m 20 "${SCRIPT_CUSTOM_URL}?t=${ts}" -o "$tmp_script" 2>/dev/null; then
+        fetched=1
+    else
+        yellow "主源连接超时，自动切换至 GitHub Raw 备用源..."
+        if curl -fsSL --connect-timeout 8 -m 20 "${SCRIPT_RAW_URL}?t=${ts}" -o "$tmp_script" 2>/dev/null; then
+            fetched=1
+        fi
+    fi
+
+    if [[ $fetched -ne 1 ]]; then
+        rm -f "$tmp_script"
+        red "拉取远程脚本失败！请检查网络或源站状态。"
+        return 1
+    fi
+
+    sed -i 's/\r$//' "$tmp_script" 2>/dev/null || true
+
+    local first_line=""
+    IFS= read -r first_line < "$tmp_script"
+    if [[ "$first_line" != "#!/bin/bash"* ]]; then
+        rm -f "$tmp_script"
+        red "下载内容异常 (非有效 Bash 脚本)，已中止更新！"
+        return 1
+    fi
+
+    if ! bash -n "$tmp_script" 2>/dev/null; then
+        rm -f "$tmp_script"
+        red "远程脚本语法校验未通过，为安全起见已放弃覆盖！"
+        return 1
+    fi
+
+    local ver_line="" remote_ver=""
+    ver_line=$(grep -m1 '^SCRIPT_VERSION=' "$tmp_script" 2>/dev/null)
+    remote_ver=$(cut -d'"' -f2 <<< "$ver_line")
+    echo -e " 本地脚本版本: ${YELLOW}v${SCRIPT_VERSION}${PLAIN}"
+    echo -e " 远程脚本版本: ${GREEN}v${remote_ver:-unknown}${PLAIN}"
+
+    if [[ -n "$remote_ver" && "$remote_ver" == "$SCRIPT_VERSION" ]]; then
+        local force
+        read -rp "版本一致，是否仍强制覆盖更新？[y/N]: " force </dev/tty
+        if [[ "${force,,}" != "y" ]]; then
+            rm -f "$tmp_script"
+            return 0
+        fi
+    fi
+
+    mv -f "$tmp_script" "$SELF_PATH"
+    chmod +x "$SELF_PATH"
+    ln -sf "$SELF_PATH" /usr/local/bin/hy2 2>/dev/null || true
+    green "脚本更新成功！正在重新加载新版本..."
+    sleep 1
+    exec bash "$SELF_PATH"
+}
+
+# -------------------- 彻底卸载 --------------------
+
+action_uninstall() {
+    echo ""
+    red "警告: 即将彻底删除 Hysteria 2 内核、配置文件、定时任务、防火墙规则及管理脚本！"
+    local confirm
+    read -rp "确认彻底卸载吗？请输入 yes (或 y) 确认: " confirm </dev/tty
+    confirm="${confirm// /}"
+    if [[ "${confirm,,}" != "yes" && "${confirm,,}" != "y" ]]; then
+        yellow "已取消卸载。"
+        return 0
+    fi
+
+    local old_port="" old_hop_end=""
+    if load_meta 2>/dev/null; then
+        old_port="${HY_PORT:-}"
+        [[ "${HY_HOP_ENABLE:-0}" == "1" ]] && old_hop_end="${HY_HOP_END:-}"
+    fi
+
+    systemctl stop hysteria-server.service >/dev/null 2>&1 || true
+    systemctl disable hysteria-server.service >/dev/null 2>&1 || true
+    disable_auto_update_timer
+
+    rm -f "$SERVICE_FILE" \
+          /lib/systemd/system/hysteria-server.service \
+          /lib/systemd/system/hysteria-server@.service \
+          /etc/systemd/system/hysteria-server@.service
+    rm -f "$SYSCTL_FILE"
+    rm -rf "$BIN_PATH" "$CONF_DIR" "$CLIENT_DIR" /usr/local/bin/hy2 /usr/bin/hy2 "$SELF_PATH"
+    if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+        userdel "$SERVICE_USER" >/dev/null 2>&1 || true
+    fi
+    systemctl daemon-reload
+
+    clean_all_firewall_rules "$old_port" "$old_hop_end"
+    green "Hysteria 2 及所有关联规则、用户与脚本已彻底清理干净！"
+    exit 0
+}
+
+# -------------------- 主菜单 --------------------
+
+show_menu() {
+    [[ ! -f "$SELF_PATH" ]] && persist_self_script >/dev/null 2>&1 || true
+
+    while true; do
+        clear
+        local local_ver port_info="未配置"
+        local_ver=$(get_local_core_version)
+        [[ -z "$local_ver" ]] && local_ver="未安装"
+
+        if load_meta 2>/dev/null && [[ -n "${HY_PORT:-}" ]]; then
+            if [[ "${HY_HOP_ENABLE:-0}" == "1" && -n "${HY_HOP_END:-}" ]]; then
+                port_info="UDP ${HY_PORT}-${HY_HOP_END} [原生跳跃]"
+            else
+                port_info="UDP ${HY_PORT}"
+            fi
+            [[ "${HY_OBFS_ENABLE:-0}" == "1" ]] && port_info="${port_info} [Salamander]"
+        fi
+
+        echo "============================================================="
+        echo -e "       ${GREEN}Hysteria 2 管理脚本 v${SCRIPT_VERSION} (单端口默认 / 跳跃可选)${PLAIN}"
+        echo -e "       ${CYAN}安装源: ${SCRIPT_CUSTOM_URL}  (备用: ${SCRIPT_REPO})${PLAIN}"
+        echo "============================================================="
+        echo -e " 服务状态 : $(get_service_status_text)   /   内核版本 : ${YELLOW}${local_ver}${PLAIN}"
+        echo -e " 监听端口 : ${CYAN}${port_info}${PLAIN}"
+        echo -e " 官方同步 : $(get_auto_update_status_text)"
+        echo "-------------------------------------------------------------"
+        echo -e " ${GREEN}1.${PLAIN} 安装 / 重新部署 Hysteria 2"
+        echo -e " ${GREEN}2.${PLAIN} 端口与原生跳跃管理 (单端口 / 范围互切，同步防火墙与链接)"
+        echo -e " ${GREEN}3.${PLAIN} 修改其他配置 (密码 / 证书 / CF DNS-01 / 伪装 / 混淆)"
+        echo -e " ${GREEN}4.${PLAIN} 查看客户端配置与分享链接"
+        echo -e " ${GREEN}5.${PLAIN} 服务控制与一键体检 (启停 / 日志 / 体检)"
+        echo " -----------------------------------------------------------"
+        echo -e " ${GREEN}6.${PLAIN} 立即检查并同步官方最新内核"
+        echo -e " ${GREEN}7.${PLAIN} 自动与官方保持同步更新设置 (每日 / 每周 / 日志 / 开关)"
+        echo -e " ${GREEN}8.${PLAIN} 检查并更新本管理脚本 (${SCRIPT_CUSTOM_URL})"
+        echo -e " ${RED}9.${PLAIN} 彻底卸载 Hysteria 2"
+        echo -e " ${GREEN}0.${PLAIN} 退出脚本"
+        echo "============================================================="
+        read -rp "请输入选项 [0-9]: " choice </dev/tty
+
+        case "$choice" in
+            1) action_install; pause ;;
+            2) action_quick_change_port; pause ;;
+            3) action_modify_conf ;;
+            4) action_show_conf 0; pause ;;
+            5) action_service_control ;;
+            6) core_check_and_upgrade 0; pause ;;
+            7) action_auto_sync_menu ;;
+            8) action_self_update; pause ;;
+            9) action_uninstall; pause ;;
+            0) exit 0 ;;
+            *) red "无效选项，请输入 0-9 之间的数字！"; sleep 1 ;;
+        esac
+    done
+}
+
+# -------------------- 入口调度 --------------------
+
+detect_system
+
+case "${1:-}" in
+    --auto)
+        action_auto_install
+        exit 0
+        ;;
+    --auto-update-core)
+        core_check_and_upgrade 1
+        exit $?
+        ;;
+    --check|--health)
+        action_health_check
+        exit 0
+        ;;
+    --version)
+        ver_now=$(get_local_core_version)
+        echo "hy2-manager v${SCRIPT_VERSION} (core: ${ver_now:-none})"
+        exit 0
+        ;;
+esac
+
+show_menu
