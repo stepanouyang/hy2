@@ -11,7 +11,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="3.2.6"
+SCRIPT_VERSION="3.2.7"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -2263,7 +2263,7 @@ action_modify_conf() {
     done
 }
 
-# 将 hysteria share --qr 输出的全块 ANSI 二维码无损压缩为纯 UTF-8 半块字符 (零 ANSI 背景色冲突，面积降至 1/4)
+# 将 hysteria share --qr 输出的全块 ANSI 二维码无损压缩为纯 UTF-8 半块字符 (2模块标准留白保护，零背景色冲突)
 compress_fullblock_qr_to_halfblock() {
     awk '
     BEGIN {
@@ -2357,7 +2357,7 @@ compress_fullblock_qr_to_halfblock() {
         }
         if (dark_bg == "") exit 1
 
-        # 裁剪原有白边并统一留出 1 模块超紧凑白边
+        # 裁剪原有白边并统一留出 2 模块标准白边 (首行为纯白缓冲行，防止首行被终端裁切或吞掉上边框)
         top_trim = 1; bot_trim = rows; left_trim = 1; right_trim = cols
         while (top_trim <= rows) {
             has_dark = 0
@@ -2388,7 +2388,7 @@ compress_fullblock_qr_to_halfblock() {
         core_w = right_trim - left_trim + 1
         if (core_h < 21 || core_w < 21 || core_h != core_w) exit 1
 
-        margin = 1
+        margin = 2
         out_h = core_h + margin * 2
         out_w = core_w + margin * 2
 
@@ -2403,7 +2403,6 @@ compress_fullblock_qr_to_halfblock() {
             }
         }
 
-        # 输出纯 UTF-8 半块字符（不带 ANSI 背景色转义，直接复用终端原生前景/背景对比度）
         for (r = 1; r <= out_h; r += 2) {
             line_out = ""
             for (c = 1; c <= out_w; c++) {
@@ -2472,7 +2471,7 @@ print_qr_if_requested() {
     if [[ $can_qr -eq 1 ]]; then
         local qr_opt="" qr_variant="mini"
         if [[ "$HY_CERT_MODE" == "selfsigned" && -n "${HY_PIN_SHA256:-}" ]]; then
-            read -rp "是否在终端打印主节点二维码？[1=超小极简码(18行,默认) / 2=含指纹完整码(24行) / N=跳过]: " qr_opt </dev/tty
+            read -rp "是否在终端打印主节点二维码？[1=超小极简码(19行,默认) / 2=含指纹完整码(25行) / N=跳过]: " qr_opt </dev/tty
             case "${qr_opt,,}" in
                 1|y|yes) qr_variant="mini" ;;
                 2)       qr_variant="full" ;;
@@ -2485,15 +2484,15 @@ print_qr_if_requested() {
         fi
 
         echo ""
+        cyan "请使用客户端扫描下方二维码:"
         if [[ "$qr_mode" == "qrencode" ]]; then
             local qr_url=""
             qr_url=$(tr -d '\015\012' < "$qr_target")
             if [[ "$qr_variant" == "mini" ]]; then
                 qr_url=$(sed -E 's/&pinSHA256=[0-9a-fA-F]+//g' <<< "$qr_url")
             fi
-            # 优先使用纯 UTF8 半块输出，避免 ANSI 背景色在浅色终端下变成黑块
-            if ! printf '%s' "$qr_url" | qrencode -t UTF8 -l L -m 1 2>/dev/null; then
-                printf '%s' "$qr_url" | qrencode -t ANSIUTF8 -l L -m 1 2>/dev/null || true
+            if ! printf '%s' "$qr_url" | qrencode -t UTF8 -l L -m 2 2>/dev/null; then
+                printf '%s' "$qr_url" | qrencode -t ANSIUTF8 -l L -m 2 2>/dev/null || true
             fi
         else
             if [[ "${HY_HOP_ENABLE:-0}" == "1" ]]; then
