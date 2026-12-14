@@ -11,7 +11,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="3.2.3"
+SCRIPT_VERSION="3.2.4"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -2263,7 +2263,7 @@ action_modify_conf() {
     done
 }
 
-# 将 hysteria share --qr 输出的全块 ANSI 二维码无损压缩为半块紧凑 UTF-8 (高度/宽度各减半，面积降至 1/4)
+# 将 hysteria share --qr 输出的全块 ANSI 二维码无损压缩为超紧凑半块 UTF-8 (面积降至 1/4，自动识别亮暗色极性)
 compress_fullblock_qr_to_halfblock() {
     awk '
     BEGIN {
@@ -2275,7 +2275,8 @@ compress_fullblock_qr_to_halfblock() {
         sub(/\r$/, "", line)
         if (line !~ /\033\[[0-9;]*m/) next
 
-        row_bits = ""
+        row_cnt = 0
+        delete row_bgs
         bg = -1
         i = 1
         n = length(line)
@@ -2285,11 +2286,11 @@ compress_fullblock_qr_to_halfblock() {
             ch = substr(line, i, 1)
             if (ch == "\033" && substr(line, i + 1, 1) == "[") {
                 if (space_run > 0) {
-                    if (bg == 40 || bg == 100) bit = "1"
-                    else if (bg == 47 || bg == 107) bit = "0"
-                    else { valid = 0; break }
-                    if (space_run % 2 != 0) { valid = 0; break }
-                    for (k = 0; k < space_run / 2; k++) row_bits = row_bits bit
+                    if (bg == -1 || space_run % 2 != 0) { valid = 0; break }
+                    for (k = 0; k < space_run / 2; k++) {
+                        row_cnt++
+                        row_bgs[row_cnt] = bg
+                    }
                     space_run = 0
                 }
                 j = i + 2
@@ -2317,69 +2318,73 @@ compress_fullblock_qr_to_halfblock() {
         }
 
         if (valid && space_run > 0) {
-            if (bg == 40 || bg == 100) bit = "1"
-            else if (bg == 47 || bg == 107) bit = "0"
-            else valid = 0
-            if (space_run % 2 != 0) valid = 0
-            for (k = 0; k < space_run / 2; k++) row_bits = row_bits bit
+            if (bg == -1 || space_run % 2 != 0) valid = 0
+            else {
+                for (k = 0; k < space_run / 2; k++) {
+                    row_cnt++
+                    row_bgs[row_cnt] = bg
+                }
+            }
         }
 
         if (!valid) exit 1
-        if (length(row_bits) > 0) {
+        if (row_cnt > 0) {
             rows++
-            grid[rows] = row_bits
+            row_lens[rows] = row_cnt
+            for (c = 1; c <= row_cnt; c++) {
+                cell_bg[rows, c] = row_bgs[c]
+            }
         }
     }
     END {
         if (!valid || rows < 21) exit 1
-        cols = length(grid[1])
+        cols = row_lens[1]
         if (cols < 21) exit 1
         diff = (rows > cols ? rows - cols : cols - rows)
         if (diff > 2) exit 1
         for (r = 1; r <= rows; r++) {
-            if (length(grid[r]) != cols) exit 1
+            if (row_lens[r] != cols) exit 1
         }
 
-        invert = (substr(grid[1], 1, 1) == "1" ? 1 : 0)
+        # 以左上角 (1,1) 静默白边的背景色作为基准亮色，避免 40/100 配色被误判为全黑
+        light_bg = cell_bg[1, 1]
+        dark_bg = -1
+        for (r = 1; r <= rows; r++) {
+            for (c = 1; c <= cols; c++) {
+                if (cell_bg[r, c] != light_bg) {
+                    if (dark_bg == -1) dark_bg = cell_bg[r, c]
+                    else if (cell_bg[r, c] != dark_bg) exit 1
+                    grid[r, c] = 1
+                } else {
+                    grid[r, c] = 0
+                }
+            }
+        }
+        if (dark_bg == -1) exit 1
 
+        # 裁剪原有白边并统一留出 1 模块超紧凑白边
         top_trim = 1; bot_trim = rows; left_trim = 1; right_trim = cols
         while (top_trim <= rows) {
             has_dark = 0
-            for (c = 1; c <= cols; c++) {
-                b = substr(grid[top_trim], c, 1) + 0
-                if (invert) b = 1 - b
-                if (b == 1) { has_dark = 1; break }
-            }
+            for (c = 1; c <= cols; c++) if (grid[top_trim, c] == 1) { has_dark = 1; break }
             if (has_dark) break
             top_trim++
         }
         while (bot_trim >= top_trim) {
             has_dark = 0
-            for (c = 1; c <= cols; c++) {
-                b = substr(grid[bot_trim], c, 1) + 0
-                if (invert) b = 1 - b
-                if (b == 1) { has_dark = 1; break }
-            }
+            for (c = 1; c <= cols; c++) if (grid[bot_trim, c] == 1) { has_dark = 1; break }
             if (has_dark) break
             bot_trim--
         }
         while (left_trim <= cols) {
             has_dark = 0
-            for (r = top_trim; r <= bot_trim; r++) {
-                b = substr(grid[r], left_trim, 1) + 0
-                if (invert) b = 1 - b
-                if (b == 1) { has_dark = 1; break }
-            }
+            for (r = top_trim; r <= bot_trim; r++) if (grid[r, left_trim] == 1) { has_dark = 1; break }
             if (has_dark) break
             left_trim++
         }
         while (right_trim >= left_trim) {
             has_dark = 0
-            for (r = top_trim; r <= bot_trim; r++) {
-                b = substr(grid[r], right_trim, 1) + 0
-                if (invert) b = 1 - b
-                if (b == 1) { has_dark = 1; break }
-            }
+            for (r = top_trim; r <= bot_trim; r++) if (grid[r, right_trim] == 1) { has_dark = 1; break }
             if (has_dark) break
             right_trim--
         }
@@ -2388,35 +2393,26 @@ compress_fullblock_qr_to_halfblock() {
         core_w = right_trim - left_trim + 1
         if (core_h < 21 || core_w < 21 || core_h != core_w) exit 1
 
-        margin = 2
+        margin = 1
         out_h = core_h + margin * 2
         out_w = core_w + margin * 2
 
-        pad_row = ""
-        for (c = 1; c <= out_w; c++) pad_row = pad_row "0"
-        pad_side = ""
-        for (c = 1; c <= margin; c++) pad_side = pad_side "0"
-
-        idx = 0
-        for (m = 1; m <= margin; m++) { idx++; norm[idx] = pad_row }
-        for (r = top_trim; r <= bot_trim; r++) {
-            s = pad_side
-            for (c = left_trim; c <= right_trim; c++) {
-                b = substr(grid[r], c, 1) + 0
-                if (invert) b = 1 - b
-                s = s b
+        for (r = 1; r <= out_h; r++) {
+            for (c = 1; c <= out_w; c++) {
+                norm[r, c] = 0
             }
-            s = s pad_side
-            idx++
-            norm[idx] = s
         }
-        for (m = 1; m <= margin; m++) { idx++; norm[idx] = pad_row }
+        for (r = top_trim; r <= bot_trim; r++) {
+            for (c = left_trim; c <= right_trim; c++) {
+                norm[r - top_trim + 1 + margin, c - left_trim + 1 + margin] = grid[r, c]
+            }
+        }
 
         for (r = 1; r <= out_h; r += 2) {
             line_out = "\033[30;107m"
             for (c = 1; c <= out_w; c++) {
-                t = substr(norm[r], c, 1) + 0
-                b = (r + 1 <= out_h ? substr(norm[r + 1], c, 1) + 0 : 0)
+                t = norm[r, c]
+                b = (r + 1 <= out_h ? norm[r + 1, c] : 0)
                 if (t == 1 && b == 1)      line_out = line_out "█"
                 else if (t == 1 && b == 0) line_out = line_out "▀"
                 else if (t == 0 && b == 1) line_out = line_out "▄"
@@ -2427,12 +2423,48 @@ compress_fullblock_qr_to_halfblock() {
     }'
 }
 
+build_mini_qr_yaml() {
+    local out_yaml="$1"
+    local primary_host=""
+    if [[ "$HY_CERT_MODE" != "selfsigned" ]]; then
+        primary_host="$HY_DOMAIN"
+    elif [[ -n "${IPV4:-}" ]]; then
+        primary_host="$IPV4"
+    elif [[ -n "${IPV6:-}" ]]; then
+        primary_host="[${IPV6}]"
+    fi
+    [[ -z "$primary_host" ]] && return 1
+
+    local esc_pwd esc_domain esc_obfs
+    esc_pwd=$(yaml_escape "$HY_AUTH_PWD")
+    esc_domain=$(yaml_escape "$HY_DOMAIN")
+    esc_obfs=$(yaml_escape "${HY_OBFS_PWD:-}")
+
+    {
+        if [[ "${HY_HOP_ENABLE:-0}" == "1" && -n "${HY_HOP_END:-}" ]]; then
+            echo "server: \"${primary_host}:${HY_PORT}-${HY_HOP_END}\""
+        else
+            echo "server: \"${primary_host}:${HY_PORT}\""
+        fi
+        echo "auth: \"${esc_pwd}\""
+        echo "tls:"
+        echo "  sni: \"${esc_domain}\""
+        echo "  insecure: true"
+        if [[ "${HY_OBFS_ENABLE:-0}" == "1" && -n "${HY_OBFS_PWD:-}" ]]; then
+            echo "obfs:"
+            echo "  type: salamander"
+            echo "  salamander:"
+            echo "    password: \"${esc_obfs}\""
+        fi
+    } > "$out_yaml"
+    return 0
+}
+
 print_qr_if_requested() {
     local qr_target="$1"
     local can_qr=0
     local qr_mode=""
 
-    # 优先使用 qrencode (原生半块紧凑输出，且保留 mport 与节点名称)
     if command -v qrencode >/dev/null 2>&1 && [[ -s "$qr_target" ]]; then
         can_qr=1
         qr_mode="qrencode"
@@ -2442,29 +2474,55 @@ print_qr_if_requested() {
     fi
 
     if [[ $can_qr -eq 1 ]]; then
-        local qr_opt
-        read -rp "是否在终端打印主节点二维码 (紧凑半块版)？[y/N]: " qr_opt </dev/tty
-        if [[ "${qr_opt,,}" == "y" ]]; then
-            echo ""
-            if [[ "$qr_mode" == "qrencode" ]]; then
-                local qr_url=""
-                qr_url=$(tr -d '\r\n' < "$qr_target")
-                if ! printf '%s' "$qr_url" | qrencode -t ANSIUTF8 -l L -m 2 2>/dev/null; then
-                    printf '%s' "$qr_url" | qrencode -t UTF8 -l L -m 2 2>/dev/null || true
+        local qr_opt="" qr_variant="mini"
+        if [[ "$HY_CERT_MODE" == "selfsigned" && -n "${HY_PIN_SHA256:-}" ]]; then
+            read -rp "是否在终端打印主节点二维码？[1=超小极简码(18行,默认) / 2=含指纹完整码(24行) / N=跳过]: " qr_opt </dev/tty
+            case "${qr_opt,,}" in
+                1|y|yes) qr_variant="mini" ;;
+                2)       qr_variant="full" ;;
+                *)       return 0 ;;
+            esac
+        else
+            read -rp "是否在终端打印主节点二维码 (超小紧凑版)？[y/N]: " qr_opt </dev/tty
+            [[ "${qr_opt,,}" == "y" || "$qr_opt" == "1" ]] || return 0
+            qr_variant="full"
+        fi
+
+        echo ""
+        if [[ "$qr_mode" == "qrencode" ]]; then
+            local qr_url=""
+            qr_url=$(tr -d '\r\n' < "$qr_target")
+            if [[ "$qr_variant" == "mini" ]]; then
+                qr_url=$(sed -E 's/&pinSHA256=[0-9a-fA-F]+//g' <<< "$qr_url")
+            fi
+            if ! printf '%s' "$qr_url" | qrencode -t ANSIUTF8 -l L -m 1 2>/dev/null; then
+                printf '%s' "$qr_url" | qrencode -t UTF8 -l L -m 1 2>/dev/null || true
+            fi
+        else
+            if [[ "${HY_HOP_ENABLE:-0}" == "1" ]]; then
+                yellow "提示: 未安装 qrencode，以下二维码由官方 hysteria share 生成 (端口位为 :起-止 格式)；如扫码 App 报错请直接复制上方含 mport 的链接。"
+            fi
+            local share_cfg="${CLIENT_DIR}/hy-client.yaml"
+            local tmp_mini_yaml=""
+            if [[ "$qr_variant" == "mini" ]]; then
+                tmp_mini_yaml="/tmp/hy2_qr.$$.yaml"
+                if build_mini_qr_yaml "$tmp_mini_yaml"; then
+                    share_cfg="$tmp_mini_yaml"
+                else
+                    rm -f "$tmp_mini_yaml"
+                    tmp_mini_yaml=""
                 fi
-            else
-                if [[ "${HY_HOP_ENABLE:-0}" == "1" ]]; then
-                    yellow "提示: 未安装 qrencode，以下二维码由官方 hysteria share 生成 (端口位为 :起-止 格式)；如扫码 App 报错请直接复制上方含 mport 的链接。"
-                fi
-                local raw_qr="" compact_qr=""
-                raw_qr=$("$BIN_PATH" share -c "${CLIENT_DIR}/hy-client.yaml" --qr 2>/dev/null || true)
-                if [[ -n "$raw_qr" ]]; then
-                    if compact_qr=$(compress_fullblock_qr_to_halfblock <<< "$raw_qr") && [[ -n "$compact_qr" ]]; then
-                        printf '%s\n' "$compact_qr"
-                    else
-                        # 过滤重复的 hysteria2:// 文本行后回退原样输出
-                        printf '%s\n' "$raw_qr" | grep -Ev '^hysteria2?://' || true
-                    fi
+            fi
+
+            local raw_qr="" compact_qr=""
+            raw_qr=$("$BIN_PATH" share -c "$share_cfg" --qr 2>/dev/null || true)
+            [[ -n "$tmp_mini_yaml" ]] && rm -f "$tmp_mini_yaml"
+
+            if [[ -n "$raw_qr" ]]; then
+                if compact_qr=$(compress_fullblock_qr_to_halfblock <<< "$raw_qr") && [[ -n "$compact_qr" ]]; then
+                    printf '%s\n' "$compact_qr"
+                else
+                    printf '%s\n' "$raw_qr" | grep -Ev '^hysteria2?://' || true
                 fi
             fi
         fi
