@@ -11,7 +11,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="3.2.2"
+SCRIPT_VERSION="3.2.3"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -76,6 +76,25 @@ get_systemd_version() {
     local v=""
     v=$(systemctl --version 2>/dev/null | awk 'NR==1{print $2}' | tr -cd '0-9')
     echo "$v"
+}
+
+version_gt() {
+    local v1="${1#v}" v2="${2#v}"
+    [[ -z "$v1" || -z "$v2" ]] && return 1
+    [[ "$v1" == "$v2" ]] && return 1
+    local IFS='.'
+    local -a a1 a2
+    read -ra a1 <<< "$v1"
+    read -ra a2 <<< "$v2"
+    local i n1 n2 max="${#a1[@]}"
+    (( ${#a2[@]} > max )) && max="${#a2[@]}"
+    for (( i = 0; i < max; i++ )); do
+        n1="${a1[i]:-0}"; n1="${n1%%[^0-9]*}"; [[ -z "$n1" ]] && n1=0
+        n2="${a2[i]:-0}"; n2="${n2%%[^0-9]*}"; [[ -z "$n2" ]] && n2=0
+        if (( 10#$n1 > 10#$n2 )); then return 0; fi
+        if (( 10#$n1 < 10#$n2 )); then return 1; fi
+    done
+    return 1
 }
 
 fix_selinux_contexts() {
@@ -155,8 +174,8 @@ persist_self_script() {
             local tmp_self="/tmp/hy2.self.$$"
             local ts
             ts=$(date +%s)
-            if curl -fsSL --connect-timeout 6 -m 15 "${SCRIPT_CUSTOM_URL}?t=${ts}" -o "$tmp_self" 2>/dev/null \
-                || curl -fsSL --connect-timeout 6 -m 15 "${SCRIPT_RAW_URL}?t=${ts}" -o "$tmp_self" 2>/dev/null; then
+            if curl -fsSL -H "Cache-Control: no-cache" --connect-timeout 6 -m 15 "${SCRIPT_CUSTOM_URL}?t=${ts}" -o "$tmp_self" 2>/dev/null \
+                || curl -fsSL -H "Cache-Control: no-cache" --connect-timeout 6 -m 15 "${SCRIPT_RAW_URL}?t=${ts}" -o "$tmp_self" 2>/dev/null; then
                 sed -i 's/\r$//' "$tmp_self" 2>/dev/null || true
                 if head -n 1 "$tmp_self" | grep -q '^#!/bin/bash' && bash -n "$tmp_self" 2>/dev/null; then
                     mv -f "$tmp_self" "$SELF_PATH"
@@ -2244,33 +2263,209 @@ action_modify_conf() {
     done
 }
 
+# 将 hysteria share --qr 输出的全块 ANSI 二维码无损压缩为半块紧凑 UTF-8 (高度/宽度各减半，面积降至 1/4)
+compress_fullblock_qr_to_halfblock() {
+    awk '
+    BEGIN {
+        rows = 0
+        valid = 1
+    }
+    {
+        line = $0
+        sub(/\r$/, "", line)
+        if (line !~ /\033\[[0-9;]*m/) next
+
+        row_bits = ""
+        bg = -1
+        i = 1
+        n = length(line)
+        space_run = 0
+
+        while (i <= n) {
+            ch = substr(line, i, 1)
+            if (ch == "\033" && substr(line, i + 1, 1) == "[") {
+                if (space_run > 0) {
+                    if (bg == 40 || bg == 100) bit = "1"
+                    else if (bg == 47 || bg == 107) bit = "0"
+                    else { valid = 0; break }
+                    if (space_run % 2 != 0) { valid = 0; break }
+                    for (k = 0; k < space_run / 2; k++) row_bits = row_bits bit
+                    space_run = 0
+                }
+                j = i + 2
+                while (j <= n && substr(line, j, 1) != "m") j++
+                if (j > n) { valid = 0; break }
+                seq = substr(line, i + 2, j - i - 2)
+                if (seq == "" || seq == "0") {
+                    bg = -1
+                } else {
+                    m = split(seq, codes, ";")
+                    for (c = 1; c <= m; c++) {
+                        code = codes[c] + 0
+                        if (code == 0 || code == 49) bg = -1
+                        else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) bg = code
+                    }
+                }
+                i = j + 1
+            } else if (ch == " ") {
+                if (bg != -1) space_run++
+                i++
+            } else {
+                valid = 0
+                break
+            }
+        }
+
+        if (valid && space_run > 0) {
+            if (bg == 40 || bg == 100) bit = "1"
+            else if (bg == 47 || bg == 107) bit = "0"
+            else valid = 0
+            if (space_run % 2 != 0) valid = 0
+            for (k = 0; k < space_run / 2; k++) row_bits = row_bits bit
+        }
+
+        if (!valid) exit 1
+        if (length(row_bits) > 0) {
+            rows++
+            grid[rows] = row_bits
+        }
+    }
+    END {
+        if (!valid || rows < 21) exit 1
+        cols = length(grid[1])
+        if (cols < 21) exit 1
+        diff = (rows > cols ? rows - cols : cols - rows)
+        if (diff > 2) exit 1
+        for (r = 1; r <= rows; r++) {
+            if (length(grid[r]) != cols) exit 1
+        }
+
+        invert = (substr(grid[1], 1, 1) == "1" ? 1 : 0)
+
+        top_trim = 1; bot_trim = rows; left_trim = 1; right_trim = cols
+        while (top_trim <= rows) {
+            has_dark = 0
+            for (c = 1; c <= cols; c++) {
+                b = substr(grid[top_trim], c, 1) + 0
+                if (invert) b = 1 - b
+                if (b == 1) { has_dark = 1; break }
+            }
+            if (has_dark) break
+            top_trim++
+        }
+        while (bot_trim >= top_trim) {
+            has_dark = 0
+            for (c = 1; c <= cols; c++) {
+                b = substr(grid[bot_trim], c, 1) + 0
+                if (invert) b = 1 - b
+                if (b == 1) { has_dark = 1; break }
+            }
+            if (has_dark) break
+            bot_trim--
+        }
+        while (left_trim <= cols) {
+            has_dark = 0
+            for (r = top_trim; r <= bot_trim; r++) {
+                b = substr(grid[r], left_trim, 1) + 0
+                if (invert) b = 1 - b
+                if (b == 1) { has_dark = 1; break }
+            }
+            if (has_dark) break
+            left_trim++
+        }
+        while (right_trim >= left_trim) {
+            has_dark = 0
+            for (r = top_trim; r <= bot_trim; r++) {
+                b = substr(grid[r], right_trim, 1) + 0
+                if (invert) b = 1 - b
+                if (b == 1) { has_dark = 1; break }
+            }
+            if (has_dark) break
+            right_trim--
+        }
+
+        core_h = bot_trim - top_trim + 1
+        core_w = right_trim - left_trim + 1
+        if (core_h < 21 || core_w < 21 || core_h != core_w) exit 1
+
+        margin = 2
+        out_h = core_h + margin * 2
+        out_w = core_w + margin * 2
+
+        pad_row = ""
+        for (c = 1; c <= out_w; c++) pad_row = pad_row "0"
+        pad_side = ""
+        for (c = 1; c <= margin; c++) pad_side = pad_side "0"
+
+        idx = 0
+        for (m = 1; m <= margin; m++) { idx++; norm[idx] = pad_row }
+        for (r = top_trim; r <= bot_trim; r++) {
+            s = pad_side
+            for (c = left_trim; c <= right_trim; c++) {
+                b = substr(grid[r], c, 1) + 0
+                if (invert) b = 1 - b
+                s = s b
+            }
+            s = s pad_side
+            idx++
+            norm[idx] = s
+        }
+        for (m = 1; m <= margin; m++) { idx++; norm[idx] = pad_row }
+
+        for (r = 1; r <= out_h; r += 2) {
+            line_out = "\033[30;107m"
+            for (c = 1; c <= out_w; c++) {
+                t = substr(norm[r], c, 1) + 0
+                b = (r + 1 <= out_h ? substr(norm[r + 1], c, 1) + 0 : 0)
+                if (t == 1 && b == 1)      line_out = line_out "█"
+                else if (t == 1 && b == 0) line_out = line_out "▀"
+                else if (t == 0 && b == 1) line_out = line_out "▄"
+                else                       line_out = line_out " "
+            }
+            print line_out "\033[0m"
+        }
+    }'
+}
+
 print_qr_if_requested() {
     local qr_target="$1"
     local can_qr=0
     local qr_mode=""
 
-    if [[ "${HY_HOP_ENABLE:-0}" == "1" ]] && command -v qrencode >/dev/null 2>&1 && [[ -f "$qr_target" ]]; then
+    # 优先使用 qrencode (原生半块紧凑输出，且保留 mport 与节点名称)
+    if command -v qrencode >/dev/null 2>&1 && [[ -s "$qr_target" ]]; then
         can_qr=1
         qr_mode="qrencode"
     elif [[ -x "$BIN_PATH" && -f "${CLIENT_DIR}/hy-client.yaml" ]] && "$BIN_PATH" share --help 2>&1 | grep -q -- '--qr'; then
         can_qr=1
         qr_mode="hysteria"
-    elif command -v qrencode >/dev/null 2>&1 && [[ -f "$qr_target" ]]; then
-        can_qr=1
-        qr_mode="qrencode"
     fi
 
     if [[ $can_qr -eq 1 ]]; then
         local qr_opt
-        read -rp "是否在终端打印主节点二维码？[y/N]: " qr_opt </dev/tty
+        read -rp "是否在终端打印主节点二维码 (紧凑半块版)？[y/N]: " qr_opt </dev/tty
         if [[ "${qr_opt,,}" == "y" ]]; then
-            if [[ "$qr_mode" == "hysteria" ]]; then
-                if [[ "${HY_HOP_ENABLE:-0}" == "1" ]]; then
-                    yellow "提示: 未安装 qrencode，以下二维码由官方 hysteria share 生成 (端口位为 :起-止 官方格式)；如扫码 App 报错请直接复制上方含 mport 的链接。"
+            echo ""
+            if [[ "$qr_mode" == "qrencode" ]]; then
+                local qr_url=""
+                qr_url=$(tr -d '\r\n' < "$qr_target")
+                if ! printf '%s' "$qr_url" | qrencode -t ANSIUTF8 -l L -m 2 2>/dev/null; then
+                    printf '%s' "$qr_url" | qrencode -t UTF8 -l L -m 2 2>/dev/null || true
                 fi
-                "$BIN_PATH" share -c "${CLIENT_DIR}/hy-client.yaml" --qr 2>/dev/null || true
             else
-                qrencode -t ANSIUTF8 < "$qr_target"
+                if [[ "${HY_HOP_ENABLE:-0}" == "1" ]]; then
+                    yellow "提示: 未安装 qrencode，以下二维码由官方 hysteria share 生成 (端口位为 :起-止 格式)；如扫码 App 报错请直接复制上方含 mport 的链接。"
+                fi
+                local raw_qr="" compact_qr=""
+                raw_qr=$("$BIN_PATH" share -c "${CLIENT_DIR}/hy-client.yaml" --qr 2>/dev/null || true)
+                if [[ -n "$raw_qr" ]]; then
+                    if compact_qr=$(compress_fullblock_qr_to_halfblock <<< "$raw_qr") && [[ -n "$compact_qr" ]]; then
+                        printf '%s\n' "$compact_qr"
+                    else
+                        # 过滤重复的 hysteria2:// 文本行后回退原样输出
+                        printf '%s\n' "$raw_qr" | grep -Ev '^hysteria2?://' || true
+                    fi
+                fi
             fi
         fi
     fi
@@ -2511,67 +2706,126 @@ action_auto_sync_menu() {
     done
 }
 
-# -------------------- 脚本自身更新 (主源 ouy.cc.cd + 备用 GitHub Raw) --------------------
+# -------------------- 脚本自身升级 (双源独立校验 + 缓存落后自动回退 GitHub) --------------------
 
-action_self_update() {
-    green "正在检查管理脚本更新 (主源: ${SCRIPT_CUSTOM_URL})..."
-    local tmp_script="/tmp/hysteria.sh.new.$$"
+fetch_and_validate_script() {
+    local url="$1"
+    local dst="$2"
     local ts
     ts=$(date +%s)
-    local fetched=0
 
-    if curl -fsSL --connect-timeout 8 -m 20 "${SCRIPT_CUSTOM_URL}?t=${ts}" -o "$tmp_script" 2>/dev/null; then
-        fetched=1
-    else
-        yellow "主源连接超时，自动切换至 GitHub Raw 备用源..."
-        if curl -fsSL --connect-timeout 8 -m 20 "${SCRIPT_RAW_URL}?t=${ts}" -o "$tmp_script" 2>/dev/null; then
-            fetched=1
-        fi
-    fi
-
-    if [[ $fetched -ne 1 ]]; then
-        rm -f "$tmp_script"
-        red "拉取远程脚本失败！请检查网络或源站状态。"
+    rm -f "$dst"
+    if ! curl -fsSL -H "Cache-Control: no-cache" --connect-timeout 8 -m 20 "${url}?t=${ts}" -o "$dst" 2>/dev/null; then
+        rm -f "$dst"
         return 1
     fi
 
-    sed -i 's/\r$//' "$tmp_script" 2>/dev/null || true
+    sed -i 's/\r$//' "$dst" 2>/dev/null || true
 
     local first_line=""
-    IFS= read -r first_line < "$tmp_script"
+    IFS= read -r first_line < "$dst"
     if [[ "$first_line" != "#!/bin/bash"* ]]; then
-        rm -f "$tmp_script"
-        red "下载内容异常 (非有效 Bash 脚本)，已中止更新！"
-        return 1
+        rm -f "$dst"
+        return 2
     fi
 
-    if ! bash -n "$tmp_script" 2>/dev/null; then
-        rm -f "$tmp_script"
-        red "远程脚本语法校验未通过，为安全起见已放弃覆盖！"
-        return 1
+    if ! bash -n "$dst" 2>/dev/null; then
+        rm -f "$dst"
+        return 3
     fi
 
-    local ver_line="" remote_ver=""
-    ver_line=$(grep -m1 '^SCRIPT_VERSION=' "$tmp_script" 2>/dev/null)
-    remote_ver=$(cut -d'"' -f2 <<< "$ver_line")
-    echo -e " 本地脚本版本: ${YELLOW}v${SCRIPT_VERSION}${PLAIN}"
-    echo -e " 远程脚本版本: ${GREEN}v${remote_ver:-unknown}${PLAIN}"
+    return 0
+}
 
-    if [[ -n "$remote_ver" && "$remote_ver" == "$SCRIPT_VERSION" ]]; then
-        local force
-        read -rp "版本一致，是否仍强制覆盖更新？[y/N]: " force </dev/tty
-        if [[ "${force,,}" != "y" ]]; then
-            rm -f "$tmp_script"
-            return 0
+action_self_update() {
+    local cli_mode="${1:-0}"
+    local force_flag="${2:-0}"
+
+    local tmp_primary="/tmp/hysteria.sh.primary.$$"
+    local tmp_backup="/tmp/hysteria.sh.backup.$$"
+    local chosen_file="" chosen_ver="" chosen_src=""
+    local primary_ver="" backup_ver="" rc_p=1 rc_b=1
+
+    green "正在检查管理脚本最新版本 (主源: ${SCRIPT_CUSTOM_URL})..."
+    fetch_and_validate_script "$SCRIPT_CUSTOM_URL" "$tmp_primary"
+    rc_p=$?
+    if [[ $rc_p -eq 0 ]]; then
+        primary_ver=$(grep -m1 '^SCRIPT_VERSION=' "$tmp_primary" 2>/dev/null | cut -d'"' -f2)
+        chosen_file="$tmp_primary"
+        chosen_ver="$primary_ver"
+        chosen_src="主源 (${SCRIPT_CUSTOM_URL})"
+    else
+        case "$rc_p" in
+            1) yellow "主源连接超时或不可达，正在切换至 GitHub Raw 备用源..." ;;
+            2) yellow "主源返回内容异常 (非 Bash 脚本)，正在切换至 GitHub Raw 备用源..." ;;
+            3) yellow "主源脚本语法校验未通过，正在切换至 GitHub Raw 备用源..." ;;
+        esac
+    fi
+
+    # 若主源失败，或主源版本未高于本地（可能存在 CDN 缓存延迟），自动比对 GitHub Raw
+    if [[ $rc_p -ne 0 ]] || ! version_gt "$primary_ver" "$SCRIPT_VERSION"; then
+        if [[ $rc_p -eq 0 ]]; then
+            cyan "主源当前为 v${primary_ver:-unknown}，同步检查 GitHub Raw 是否有更新版本..."
+        fi
+        fetch_and_validate_script "$SCRIPT_RAW_URL" "$tmp_backup"
+        rc_b=$?
+        if [[ $rc_b -eq 0 ]]; then
+            backup_ver=$(grep -m1 '^SCRIPT_VERSION=' "$tmp_backup" 2>/dev/null | cut -d'"' -f2)
+            if [[ -z "$chosen_file" ]] || version_gt "$backup_ver" "$chosen_ver"; then
+                chosen_file="$tmp_backup"
+                chosen_ver="$backup_ver"
+                chosen_src="GitHub Raw (${SCRIPT_REPO})"
+            fi
         fi
     fi
 
-    mv -f "$tmp_script" "$SELF_PATH"
-    chmod +x "$SELF_PATH"
-    ln -sf "$SELF_PATH" /usr/local/bin/hy2 2>/dev/null || true
-    green "脚本更新成功！正在重新加载新版本..."
-    sleep 1
-    exec bash "$SELF_PATH"
+    if [[ -z "$chosen_file" || ! -s "$chosen_file" ]]; then
+        rm -f "$tmp_primary" "$tmp_backup"
+        red "主源与 GitHub 备用源均拉取或语法校验失败，为安全起见已放弃升级！"
+        return 1
+    fi
+
+    echo -e " 选用更新源  : ${CYAN}${chosen_src}${PLAIN}"
+    echo -e " 本地脚本版本: ${YELLOW}v${SCRIPT_VERSION}${PLAIN}"
+    echo -e " 远程最新版本: ${GREEN}v${chosen_ver:-unknown}${PLAIN}"
+
+    if [[ -n "$chosen_ver" ]] && ! version_gt "$chosen_ver" "$SCRIPT_VERSION"; then
+        if [[ "$cli_mode" == "1" ]]; then
+            if [[ "$force_flag" != "1" ]]; then
+                green "当前已是最新稳定版本 (v${SCRIPT_VERSION})，无需重复升级。(如需强制覆写请加 --force)"
+                rm -f "$tmp_primary" "$tmp_backup"
+                return 0
+            fi
+        else
+            local force
+            read -rp "当前已是最新版本 (v${SCRIPT_VERSION})，是否仍强制覆盖刷新？[y/N]: " force </dev/tty
+            if [[ "${force,,}" != "y" ]]; then
+                rm -f "$tmp_primary" "$tmp_backup"
+                return 0
+            fi
+        fi
+    fi
+
+    local bak_self="${SELF_PATH}.bak.$$"
+    [[ -f "$SELF_PATH" ]] && cp -f "$SELF_PATH" "$bak_self" 2>/dev/null || true
+
+    if mv -f "$chosen_file" "$SELF_PATH"; then
+        rm -f "$tmp_primary" "$tmp_backup" "$bak_self"
+        chmod +x "$SELF_PATH"
+        ln -sf "$SELF_PATH" /usr/local/bin/hy2 2>/dev/null || true
+        green "管理脚本已成功升级至 v${chosen_ver:-latest}！(快捷命令: hy2)"
+        if [[ "$cli_mode" == "1" ]]; then
+            return 0
+        fi
+        green "正在重新加载新版本脚本..."
+        sleep 1
+        exec bash "$SELF_PATH"
+    else
+        [[ -f "$bak_self" ]] && mv -f "$bak_self" "$SELF_PATH" 2>/dev/null || true
+        rm -f "$tmp_primary" "$tmp_backup"
+        red "写入 ${SELF_PATH} 失败，已恢复原脚本！"
+        return 1
+    fi
 }
 
 # -------------------- 彻底卸载 --------------------
@@ -2616,7 +2870,11 @@ action_uninstall() {
 # -------------------- 主菜单 --------------------
 
 show_menu() {
-    [[ ! -f "$SELF_PATH" ]] && persist_self_script >/dev/null 2>&1 || true
+    local running_real=""
+    running_real=$(readlink -f "$0" 2>/dev/null || true)
+    if [[ ! -f "$SELF_PATH" || "$running_real" != "$SELF_PATH" ]]; then
+        persist_self_script >/dev/null 2>&1 || true
+    fi
 
     while true; do
         clear
@@ -2649,7 +2907,7 @@ show_menu() {
         echo " -----------------------------------------------------------"
         echo -e " ${GREEN}6.${PLAIN} 立即检查并同步官方最新内核"
         echo -e " ${GREEN}7.${PLAIN} 自动与官方保持同步更新设置 (每日 / 每周 / 日志 / 开关)"
-        echo -e " ${GREEN}8.${PLAIN} 检查并更新本管理脚本 (${SCRIPT_CUSTOM_URL})"
+        echo -e " ${GREEN}8.${PLAIN} 升级本管理脚本 (ouy.cc.cd / GitHub 双源校验)"
         echo -e " ${RED}9.${PLAIN} 彻底卸载 Hysteria 2"
         echo -e " ${GREEN}0.${PLAIN} 退出脚本"
         echo "============================================================="
@@ -2663,7 +2921,7 @@ show_menu() {
             5) action_service_control ;;
             6) core_check_and_upgrade 0; pause ;;
             7) action_auto_sync_menu ;;
-            8) action_self_update; pause ;;
+            8) action_self_update 0 0; pause ;;
             9) action_uninstall; pause ;;
             0) exit 0 ;;
             *) red "无效选项，请输入 0-9 之间的数字！"; sleep 1 ;;
@@ -2684,11 +2942,17 @@ case "${1:-}" in
         core_check_and_upgrade 1
         exit $?
         ;;
+    --update|--upgrade|--self-update|update|upgrade)
+        force_opt=0
+        [[ "${2:-}" == "-f" || "${2:-}" == "--force" ]] && force_opt=1
+        action_self_update 1 "$force_opt"
+        exit $?
+        ;;
     --check|--health)
         action_health_check
         exit 0
         ;;
-    --version)
+    --version|-v)
         ver_now=$(get_local_core_version)
         echo "hy2-manager v${SCRIPT_VERSION} (core: ${ver_now:-none})"
         exit 0
