@@ -11,7 +11,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="3.2.4"
+SCRIPT_VERSION="3.2.5"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -2272,7 +2272,7 @@ compress_fullblock_qr_to_halfblock() {
     }
     {
         line = $0
-        sub(/\r$/, "", line)
+        sub(/\015$/, "", line)
         if (line !~ /\033\[[0-9;]*m/) next
 
         row_cnt = 0
@@ -2408,8 +2408,9 @@ compress_fullblock_qr_to_halfblock() {
             }
         }
 
+        # 同时声明 47(标准白) 与 107(亮白)，兼顾现代终端与仅支持基础 16 色的 SSH 客户端
         for (r = 1; r <= out_h; r += 2) {
-            line_out = "\033[30;107m"
+            line_out = "\033[30;47;107m"
             for (c = 1; c <= out_w; c++) {
                 t = norm[r, c]
                 b = (r + 1 <= out_h ? norm[r + 1, c] : 0)
@@ -2491,7 +2492,7 @@ print_qr_if_requested() {
         echo ""
         if [[ "$qr_mode" == "qrencode" ]]; then
             local qr_url=""
-            qr_url=$(tr -d '\r\n' < "$qr_target")
+            qr_url=$(tr -d '\015\012' < "$qr_target")
             if [[ "$qr_variant" == "mini" ]]; then
                 qr_url=$(sed -E 's/&pinSHA256=[0-9a-fA-F]+//g' <<< "$qr_url")
             fi
