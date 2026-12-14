@@ -11,7 +11,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="3.2.7"
+SCRIPT_VERSION="3.2.8"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -29,6 +29,8 @@ SERVICE_USER="hysteria"
 SERVICE_FILE="/etc/systemd/system/hysteria-server.service"
 AUTO_UPDATE_SERVICE="/etc/systemd/system/hysteria-update.service"
 AUTO_UPDATE_TIMER="/etc/systemd/system/hysteria-update.timer"
+SCRIPT_UPDATE_SERVICE="/etc/systemd/system/hysteria-script-update.service"
+SCRIPT_UPDATE_TIMER="/etc/systemd/system/hysteria-script-update.timer"
 SYSCTL_FILE="/etc/sysctl.d/99-hysteria.conf"
 
 RED="\033[31m"
@@ -105,12 +107,15 @@ fix_selinux_contexts() {
 
     if command -v restorecon >/dev/null 2>&1; then
         restorecon -RF "$BIN_PATH" "$CONF_DIR" "$SERVICE_FILE" \
-            "$AUTO_UPDATE_SERVICE" "$AUTO_UPDATE_TIMER" >/dev/null 2>&1 || true
+            "$AUTO_UPDATE_SERVICE" "$AUTO_UPDATE_TIMER" \
+            "$SCRIPT_UPDATE_SERVICE" "$SCRIPT_UPDATE_TIMER" >/dev/null 2>&1 || true
     elif command -v chcon >/dev/null 2>&1; then
         [[ -f "$BIN_PATH" ]] && chcon -t bin_t "$BIN_PATH" >/dev/null 2>&1 || true
         [[ -f "$SERVICE_FILE" ]] && chcon -t systemd_unit_file_t "$SERVICE_FILE" >/dev/null 2>&1 || true
         [[ -f "$AUTO_UPDATE_SERVICE" ]] && chcon -t systemd_unit_file_t "$AUTO_UPDATE_SERVICE" >/dev/null 2>&1 || true
         [[ -f "$AUTO_UPDATE_TIMER" ]] && chcon -t systemd_unit_file_t "$AUTO_UPDATE_TIMER" >/dev/null 2>&1 || true
+        [[ -f "$SCRIPT_UPDATE_SERVICE" ]] && chcon -t systemd_unit_file_t "$SCRIPT_UPDATE_SERVICE" >/dev/null 2>&1 || true
+        [[ -f "$SCRIPT_UPDATE_TIMER" ]] && chcon -t systemd_unit_file_t "$SCRIPT_UPDATE_TIMER" >/dev/null 2>&1 || true
     fi
 }
 
@@ -553,6 +558,20 @@ get_auto_update_status_text() {
             echo -e "${GREEN}已开启 (每周日 04:00 同步官方)${PLAIN}"
         else
             echo -e "${GREEN}已开启 (定时同步官方)${PLAIN}"
+        fi
+    else
+        echo -e "${YELLOW}未开启${PLAIN}"
+    fi
+}
+
+get_script_auto_update_status_text() {
+    if systemctl is-enabled --quiet hysteria-script-update.timer 2>/dev/null; then
+        if grep -Fq 'OnCalendar=*-*-* ' "$SCRIPT_UPDATE_TIMER" 2>/dev/null; then
+            echo -e "${GREEN}已开启 (每日 04:30 自动升级)${PLAIN}"
+        elif grep -Fq 'OnCalendar=Sun ' "$SCRIPT_UPDATE_TIMER" 2>/dev/null; then
+            echo -e "${GREEN}已开启 (每周日 04:30 自动升级)${PLAIN}"
+        else
+            echo -e "${GREEN}已开启 (定时自动升级)${PLAIN}"
         fi
     else
         echo -e "${YELLOW}未开启${PLAIN}"
@@ -1911,7 +1930,7 @@ action_install() {
 }
 
 # 无人值守 --auto 极速部署模式
-# 支持环境变量: HY_PORT, HY_HOP_RANGE(如20000-30000), HY_DOMAIN, HY_CF_TOKEN, HY_ACME_CA, HY_SNI, HY_EMAIL, HY_PASS, HY_MASQ, HY_OBFS, HY_AUTO_SYNC(daily/weekly)
+# 支持环境变量: HY_PORT, HY_HOP_RANGE(如20000-30000), HY_DOMAIN, HY_CF_TOKEN, HY_ACME_CA, HY_SNI, HY_EMAIL, HY_PASS, HY_MASQ, HY_OBFS, HY_AUTO_SYNC(daily/weekly), HY_AUTO_UPDATE_SCRIPT(daily/weekly)
 action_auto_install() {
     local env_port="${HY_PORT:-}"
     local env_hop_range="${HY_HOP_RANGE:-}"
@@ -1924,6 +1943,7 @@ action_auto_install() {
     local env_masq="${HY_MASQ:-www.bing.com}"
     local env_obfs="${HY_OBFS:-}"
     local env_auto_sync="${HY_AUTO_SYNC:-}"
+    local env_auto_update_script="${HY_AUTO_UPDATE_SCRIPT:-}"
 
     cyan "=================================================="
     cyan " Hysteria 2 无人值守极速部署模式 (v${SCRIPT_VERSION})"
@@ -2048,6 +2068,11 @@ action_auto_install() {
         weekly) enable_auto_update_timer weekly || true ;;
     esac
 
+    case "${env_auto_update_script,,}" in
+        daily)  enable_script_auto_update_timer daily || true ;;
+        weekly) enable_script_auto_update_timer weekly || true ;;
+    esac
+
     green "[4/4] 启动服务并输出节点链接..."
     restart_and_verify || exit 1
     action_show_conf 1
@@ -2109,7 +2134,8 @@ action_health_check() {
     cur_ver=$(get_local_core_version)
     [[ -z "$cur_ver" ]] && cur_ver="未安装"
 
-    echo -e " 1. 核心版本   : ${YELLOW}${cur_ver}${PLAIN}  |  自动同步: $(get_auto_update_status_text)"
+    echo -e " 1. 核心版本   : ${YELLOW}${cur_ver}${PLAIN}  |  内核同步: $(get_auto_update_status_text)"
+    echo -e "    脚本版本   : ${YELLOW}v${SCRIPT_VERSION}${PLAIN}  |  脚本同步: $(get_script_auto_update_status_text)"
     echo -e " 2. 服务状态   : ${status_str} (PID: ${pid:-无} / 运行用户: ${run_user} / 已运行: ${uptime_str})"
     echo -e " 3. 资源占用   : 内存 ${CYAN}${rss_mb}${PLAIN}  |  CPU ${CYAN}${cpu_pct}%${PLAIN}"
 
@@ -2867,6 +2893,7 @@ action_self_update() {
         rm -f "$tmp_primary" "$tmp_backup" "$bak_self"
         chmod +x "$SELF_PATH"
         ln -sf "$SELF_PATH" /usr/local/bin/hy2 2>/dev/null || true
+        fix_selinux_contexts
         green "管理脚本已成功升级至 v${chosen_ver:-latest}！(快捷命令: hy2)"
         if [[ "$cli_mode" == "1" ]]; then
             return 0
@@ -2880,6 +2907,98 @@ action_self_update() {
         red "写入 ${SELF_PATH} 失败，已恢复原脚本！"
         return 1
     fi
+}
+
+# -------------------- 脚本自身自动升级定时任务 --------------------
+
+enable_script_auto_update_timer() {
+    local cycle="${1:-weekly}"
+    local on_calendar="Sun *-*-* 04:30:00"
+    local desc_text="每周日凌晨 04:30 左右"
+
+    if [[ "$cycle" == "daily" ]]; then
+        on_calendar="*-*-* 04:30:00"
+        desc_text="每天凌晨 04:30 左右"
+    fi
+
+    if ! persist_self_script || [[ ! -f "$SELF_PATH" ]]; then
+        red "错误: 无法持久化本地脚本 (${SELF_PATH})，无法创建自动升级服务！"
+        return 1
+    fi
+
+    local sd_ver="" delay_line="RandomizedDelaySec=1800"
+    sd_ver=$(get_systemd_version)
+    if [[ "$sd_ver" =~ ^[0-9]+$ ]] && (( sd_ver < 229 )); then
+        delay_line=""
+    fi
+
+    cat > "$SCRIPT_UPDATE_SERVICE" << EOF
+[Unit]
+Description=Hysteria 2 Manager Script Auto Update
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash ${SELF_PATH} --auto-update-script
+EOF
+
+    {
+        echo "[Unit]"
+        echo "Description=Hysteria 2 Manager Script Auto Update Timer"
+        echo ""
+        echo "[Timer]"
+        echo "OnCalendar=${on_calendar}"
+        [[ -n "$delay_line" ]] && echo "$delay_line"
+        echo "Persistent=true"
+        echo ""
+        echo "[Install]"
+        echo "WantedBy=timers.target"
+    } > "$SCRIPT_UPDATE_TIMER"
+
+    fix_selinux_contexts
+    systemctl daemon-reload
+    systemctl enable hysteria-script-update.timer >/dev/null 2>&1 || true
+    systemctl start hysteria-script-update.timer >/dev/null 2>&1 || true
+    green "已开启自动升级本管理脚本 (${desc_text} 静默检查 ouy.cc.cd / GitHub 双源，通过语法校验后自动升级)。"
+}
+
+disable_script_auto_update_timer() {
+    systemctl stop hysteria-script-update.timer >/dev/null 2>&1 || true
+    systemctl disable hysteria-script-update.timer >/dev/null 2>&1 || true
+    rm -f "$SCRIPT_UPDATE_SERVICE" "$SCRIPT_UPDATE_TIMER"
+    systemctl daemon-reload
+    yellow "已关闭自动升级本管理脚本定时器。"
+}
+
+action_script_auto_sync_menu() {
+    while true; do
+        echo ""
+        cyan "--- 自动升级本管理脚本设置 [当前: v${SCRIPT_VERSION} / 状态: $(get_script_auto_update_status_text)] ---"
+        echo -e " ${GREEN}1.${PLAIN} 开启【每日】自动升级本管理脚本 (每天 04:30 双源校验并静默升级)"
+        echo -e " ${GREEN}2.${PLAIN} 开启【每周】自动升级本管理脚本 (每周日 04:30 双源校验并静默升级)"
+        echo -e " ${GREEN}3.${PLAIN} 立即执行一次静默自动升级测试 (双源校验 + 语法检查)"
+        echo -e " ${GREEN}4.${PLAIN} 查看下次触发时间与最近脚本升级日志"
+        echo -e " ${GREEN}5.${PLAIN} 关闭自动升级本管理脚本"
+        echo -e " ${GREEN}0.${PLAIN} 返回主菜单"
+        read -rp "请选择 [0-5]: " opt </dev/tty
+        case "$opt" in
+            1) enable_script_auto_update_timer daily ;;
+            2) enable_script_auto_update_timer weekly ;;
+            3) action_self_update 1 0 ;;
+            4)
+                echo ""
+                cyan "[定时器状态]"
+                systemctl list-timers --all hysteria-script-update.timer --no-pager 2>/dev/null || yellow "定时器未启用。"
+                echo ""
+                cyan "[最近 25 条脚本升级日志]"
+                journalctl -u hysteria-script-update.service -n 25 --no-pager 2>/dev/null || yellow "暂无历史脚本升级日志。"
+                ;;
+            5) disable_script_auto_update_timer ;;
+            0) break ;;
+            *) red "无效选项，请重新输入！" ;;
+        esac
+    done
 }
 
 # -------------------- 彻底卸载 --------------------
@@ -2904,6 +3023,7 @@ action_uninstall() {
     systemctl stop hysteria-server.service >/dev/null 2>&1 || true
     systemctl disable hysteria-server.service >/dev/null 2>&1 || true
     disable_auto_update_timer
+    disable_script_auto_update_timer
 
     rm -f "$SERVICE_FILE" \
           /lib/systemd/system/hysteria-server.service \
@@ -2951,7 +3071,8 @@ show_menu() {
         echo "============================================================="
         echo -e " 服务状态 : $(get_service_status_text)   /   内核版本 : ${YELLOW}${local_ver}${PLAIN}"
         echo -e " 监听端口 : ${CYAN}${port_info}${PLAIN}"
-        echo -e " 官方同步 : $(get_auto_update_status_text)"
+        echo -e " 内核同步 : $(get_auto_update_status_text)"
+        echo -e " 脚本同步 : $(get_script_auto_update_status_text)"
         echo "-------------------------------------------------------------"
         echo -e " ${GREEN}1.${PLAIN} 安装 / 重新部署 Hysteria 2"
         echo -e " ${GREEN}2.${PLAIN} 端口与原生跳跃管理 (单端口 / 范围互切，同步防火墙与链接)"
@@ -2961,11 +3082,12 @@ show_menu() {
         echo " -----------------------------------------------------------"
         echo -e " ${GREEN}6.${PLAIN} 立即检查并同步官方最新内核"
         echo -e " ${GREEN}7.${PLAIN} 自动与官方保持同步更新设置 (每日 / 每周 / 日志 / 开关)"
-        echo -e " ${GREEN}8.${PLAIN} 升级本管理脚本 (ouy.cc.cd / GitHub 双源校验)"
-        echo -e " ${RED}9.${PLAIN} 彻底卸载 Hysteria 2"
+        echo -e " ${GREEN}8.${PLAIN} 立即检查并升级本管理脚本 (ouy.cc.cd / GitHub 双源校验)"
+        echo -e " ${GREEN}9.${PLAIN} 自动升级本管理脚本设置 (每日 / 每周 / 日志 / 开关)"
+        echo -e " ${RED}10.${PLAIN} 彻底卸载 Hysteria 2"
         echo -e " ${GREEN}0.${PLAIN} 退出脚本"
         echo "============================================================="
-        read -rp "请输入选项 [0-9]: " choice </dev/tty
+        read -rp "请输入选项 [0-10]: " choice </dev/tty
 
         case "$choice" in
             1) action_install; pause ;;
@@ -2976,9 +3098,10 @@ show_menu() {
             6) core_check_and_upgrade 0; pause ;;
             7) action_auto_sync_menu ;;
             8) action_self_update 0 0; pause ;;
-            9) action_uninstall; pause ;;
+            9) action_script_auto_sync_menu ;;
+            10) action_uninstall; pause ;;
             0) exit 0 ;;
-            *) red "无效选项，请输入 0-9 之间的数字！"; sleep 1 ;;
+            *) red "无效选项，请输入 0-10 之间的数字！"; sleep 1 ;;
         esac
     done
 }
@@ -2994,6 +3117,10 @@ case "${1:-}" in
         ;;
     --auto-update-core)
         core_check_and_upgrade 1
+        exit $?
+        ;;
+    --auto-update-script)
+        action_self_update 1 0
         exit $?
         ;;
     --update|--upgrade|--self-update|update|upgrade)
