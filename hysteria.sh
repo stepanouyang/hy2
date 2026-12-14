@@ -11,7 +11,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="3.2.5"
+SCRIPT_VERSION="3.2.6"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -2263,7 +2263,7 @@ action_modify_conf() {
     done
 }
 
-# 将 hysteria share --qr 输出的全块 ANSI 二维码无损压缩为超紧凑半块 UTF-8 (面积降至 1/4，自动识别亮暗色极性)
+# 将 hysteria share --qr 输出的全块 ANSI 二维码无损压缩为纯 UTF-8 半块字符 (零 ANSI 背景色冲突，面积降至 1/4)
 compress_fullblock_qr_to_halfblock() {
     awk '
     BEGIN {
@@ -2277,7 +2277,7 @@ compress_fullblock_qr_to_halfblock() {
 
         row_cnt = 0
         delete row_bgs
-        bg = -1
+        bg = ""
         i = 1
         n = length(line)
         space_run = 0
@@ -2286,7 +2286,7 @@ compress_fullblock_qr_to_halfblock() {
             ch = substr(line, i, 1)
             if (ch == "\033" && substr(line, i + 1, 1) == "[") {
                 if (space_run > 0) {
-                    if (bg == -1 || space_run % 2 != 0) { valid = 0; break }
+                    if (bg == "" || space_run % 2 != 0) { valid = 0; break }
                     for (k = 0; k < space_run / 2; k++) {
                         row_cnt++
                         row_bgs[row_cnt] = bg
@@ -2297,19 +2297,14 @@ compress_fullblock_qr_to_halfblock() {
                 while (j <= n && substr(line, j, 1) != "m") j++
                 if (j > n) { valid = 0; break }
                 seq = substr(line, i + 2, j - i - 2)
-                if (seq == "" || seq == "0") {
-                    bg = -1
+                if (seq == "" || seq == "0" || seq == "49") {
+                    bg = ""
                 } else {
-                    m = split(seq, codes, ";")
-                    for (c = 1; c <= m; c++) {
-                        code = codes[c] + 0
-                        if (code == 0 || code == 49) bg = -1
-                        else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) bg = code
-                    }
+                    bg = seq
                 }
                 i = j + 1
             } else if (ch == " ") {
-                if (bg != -1) space_run++
+                if (bg != "") space_run++
                 i++
             } else {
                 valid = 0
@@ -2318,7 +2313,7 @@ compress_fullblock_qr_to_halfblock() {
         }
 
         if (valid && space_run > 0) {
-            if (bg == -1 || space_run % 2 != 0) valid = 0
+            if (bg == "" || space_run % 2 != 0) valid = 0
             else {
                 for (k = 0; k < space_run / 2; k++) {
                     row_cnt++
@@ -2346,13 +2341,13 @@ compress_fullblock_qr_to_halfblock() {
             if (row_lens[r] != cols) exit 1
         }
 
-        # 以左上角 (1,1) 静默白边的背景色作为基准亮色，避免 40/100 配色被误判为全黑
+        # 以左上角 (1,1) 静默白边的样式作为基准亮色，自动兼容 16色/256色/真彩色
         light_bg = cell_bg[1, 1]
-        dark_bg = -1
+        dark_bg = ""
         for (r = 1; r <= rows; r++) {
             for (c = 1; c <= cols; c++) {
                 if (cell_bg[r, c] != light_bg) {
-                    if (dark_bg == -1) dark_bg = cell_bg[r, c]
+                    if (dark_bg == "") dark_bg = cell_bg[r, c]
                     else if (cell_bg[r, c] != dark_bg) exit 1
                     grid[r, c] = 1
                 } else {
@@ -2360,7 +2355,7 @@ compress_fullblock_qr_to_halfblock() {
                 }
             }
         }
-        if (dark_bg == -1) exit 1
+        if (dark_bg == "") exit 1
 
         # 裁剪原有白边并统一留出 1 模块超紧凑白边
         top_trim = 1; bot_trim = rows; left_trim = 1; right_trim = cols
@@ -2408,9 +2403,9 @@ compress_fullblock_qr_to_halfblock() {
             }
         }
 
-        # 同时声明 47(标准白) 与 107(亮白)，兼顾现代终端与仅支持基础 16 色的 SSH 客户端
+        # 输出纯 UTF-8 半块字符（不带 ANSI 背景色转义，直接复用终端原生前景/背景对比度）
         for (r = 1; r <= out_h; r += 2) {
-            line_out = "\033[30;47;107m"
+            line_out = ""
             for (c = 1; c <= out_w; c++) {
                 t = norm[r, c]
                 b = (r + 1 <= out_h ? norm[r + 1, c] : 0)
@@ -2419,7 +2414,7 @@ compress_fullblock_qr_to_halfblock() {
                 else if (t == 0 && b == 1) line_out = line_out "▄"
                 else                       line_out = line_out " "
             }
-            print line_out "\033[0m"
+            print line_out
         }
     }'
 }
@@ -2496,8 +2491,9 @@ print_qr_if_requested() {
             if [[ "$qr_variant" == "mini" ]]; then
                 qr_url=$(sed -E 's/&pinSHA256=[0-9a-fA-F]+//g' <<< "$qr_url")
             fi
-            if ! printf '%s' "$qr_url" | qrencode -t ANSIUTF8 -l L -m 1 2>/dev/null; then
-                printf '%s' "$qr_url" | qrencode -t UTF8 -l L -m 1 2>/dev/null || true
+            # 优先使用纯 UTF8 半块输出，避免 ANSI 背景色在浅色终端下变成黑块
+            if ! printf '%s' "$qr_url" | qrencode -t UTF8 -l L -m 1 2>/dev/null; then
+                printf '%s' "$qr_url" | qrencode -t ANSIUTF8 -l L -m 1 2>/dev/null || true
             fi
         else
             if [[ "${HY_HOP_ENABLE:-0}" == "1" ]]; then
