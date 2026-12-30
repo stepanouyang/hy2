@@ -11,7 +11,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="3.3.1"
+SCRIPT_VERSION="3.3.2"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -501,7 +501,14 @@ fix_conf_permissions() {
     fi
     chmod 750 "$CONF_DIR" "$ACME_DIR" 2>/dev/null || true
     [[ -f "$CONF_FILE" ]] && chmod 640 "$CONF_FILE" 2>/dev/null || true
-    [[ -f "$META_FILE" ]] && chmod 600 "$META_FILE" 2>/dev/null || true
+    if [[ -f "$META_FILE" ]]; then
+        chown root:root "$META_FILE" 2>/dev/null || true
+        chmod 600 "$META_FILE" 2>/dev/null || true
+    fi
+    if [[ -f "$WARP_CONF" ]]; then
+        chown root:root "$WARP_CONF" 2>/dev/null || true
+        chmod 600 "$WARP_CONF" 2>/dev/null || true
+    fi
     [[ -f "${CONF_DIR}/private.key" ]] && chmod 600 "${CONF_DIR}/private.key" 2>/dev/null || true
     [[ -f "${CONF_DIR}/cert.crt" ]] && chmod 644 "${CONF_DIR}/cert.crt" 2>/dev/null || true
     [[ -f "${CONF_DIR}/custom.key" ]] && chmod 600 "${CONF_DIR}/custom.key" 2>/dev/null || true
@@ -1197,13 +1204,26 @@ rebuild_configs() {
                 echo "    type: direct"
             elif [[ "$warp_mode" == "split" ]]; then
                 ensure_warp_rules_file
-                local split_expr=""
-                split_expr=$(build_warp_acl_match_expr)
+                local core_ver="" use_legacy_acl=0
+                core_ver=$(get_local_core_version 2>/dev/null || true)
+                if [[ -n "$core_ver" ]] && version_gt "2.14.0" "$core_ver"; then
+                    use_legacy_acl=1
+                fi
+
+                local split_expr="" split_inline=""
+                if [[ $use_legacy_acl -eq 1 ]]; then
+                    split_inline=$(build_warp_acl_inline_lines)
+                else
+                    split_expr=$(build_warp_acl_match_expr)
+                fi
+
                 echo ""
                 echo "sniff:"
                 echo "  enable: true"
                 echo "  timeout: 2s"
                 echo "  rewriteDomain: false"
+                echo "  tcpPorts: 80,443"
+                echo "  udpPorts: 443"
                 echo ""
                 echo "outbounds:"
                 echo "  - name: direct"
@@ -1214,12 +1234,26 @@ rebuild_configs() {
                 echo "      addr: \"${esc_warp_socks}\""
                 echo ""
                 echo "acl:"
-                echo "  rules:"
-                if [[ -n "$split_expr" ]]; then
-                    echo "    - outbound: warp"
-                    echo "      match: ${split_expr}"
+                if [[ $use_legacy_acl -eq 1 ]]; then
+                    echo "  inline:"
+                    if [[ -n "$split_inline" ]]; then
+                        while IFS= read -r inline_rule; do
+                            [[ -n "$inline_rule" ]] && echo "    - ${inline_rule}"
+                        done <<< "$split_inline"
+                    else
+                        yellow "提示: 当前 WARP 分流规则为空，所有流量将走 VPS 原生直连。" >&2
+                    fi
+                    echo "    - direct(all)"
+                else
+                    echo "  rules:"
+                    if [[ -n "$split_expr" ]]; then
+                        echo "    - outbound: warp"
+                        echo "      match: ${split_expr}"
+                    else
+                        yellow "提示: 当前 WARP 分流规则为空，所有流量将走 VPS 原生直连。" >&2
+                    fi
+                    echo "    - outbound: direct"
                 fi
-                echo "    - outbound: direct"
             fi
         fi
     } > "$CONF_FILE"
@@ -1439,7 +1473,27 @@ restart_and_verify() {
         return 1
     fi
 
-    if [[ -n "${HY_PORT:-}" ]] && is_udp_port_listening "$HY_PORT"; then
+    local listening=0
+    if [[ -n "${HY_PORT:-}" ]]; then
+        if is_udp_port_listening "$HY_PORT"; then
+            listening=1
+        elif [[ -f "$CONF_FILE" ]] && grep -Eq 'geosite|geoip' "$CONF_FILE" 2>/dev/null; then
+            yellow "检测到配置包含 GeoSite/GeoIP 规则，正在等待 Geo 数据库初始化/下载 (最多 10 秒)..."
+            local w_try
+            for (( w_try = 0; w_try < 10; w_try++ )); do
+                sleep 1
+                if ! systemctl is-active --quiet hysteria-server.service 2>/dev/null; then
+                    break
+                fi
+                if is_udp_port_listening "$HY_PORT"; then
+                    listening=1
+                    break
+                fi
+            done
+        fi
+    fi
+
+    if [[ -n "${HY_PORT:-}" && $listening -eq 1 ]]; then
         if [[ "${HY_HOP_ENABLE:-0}" == "1" && -n "${HY_HOP_END:-}" ]]; then
             green "Hysteria 2 服务运行正常，已实测监听 UDP ${HY_PORT} (原生端口跳跃范围: ${HY_PORT}-${HY_HOP_END})！"
         else
@@ -3076,10 +3130,34 @@ is_warp_socks_running() {
     is_tcp_port_in_use "$port"
 }
 
+is_warp_socks_port_active() {
+    local p="$1"
+    [[ "$p" =~ ^[0-9]+$ ]] || return 1
+    local list
+    list=$(ss -tlnp 2>/dev/null) || return 1
+    local svc_active=0
+    systemctl is-active --quiet hysteria-warp.service 2>/dev/null && svc_active=1
+    awk -v port="$p" -v svc_active="$svc_active" -v cfg_port="${HY_WARP_SOCKS_PORT:-40000}" '
+        NR == 1 && ($1 == "State" || $1 == "Netid") { next }
+        {
+            addr = ($1 == "udp" || $1 == "tcp" ? $5 : $4)
+            n = split(addr, a, ":")
+            if (a[n] != port) next
+            host = substr(addr, 1, length(addr) - length(port) - 1)
+            if (host != "127.0.0.1" && host != "::1" && host != "[::1]" && host != "0.0.0.0" && host != "*" && host != "::" && host != "[::]") next
+            if ($0 ~ /"wireproxy"|"warp-svc"/ || (svc_active == 1 && port == cfg_port)) {
+                found = 1
+                exit
+            }
+        }
+        END { exit !found }
+    ' <<< "$list"
+}
+
 detect_active_warp_socks() {
     local p
     for p in "${HY_WARP_SOCKS_PORT:-40000}" 40000 40001 10808; do
-        if is_tcp_port_in_use "$p"; then
+        if is_warp_socks_port_active "$p"; then
             echo "127.0.0.1:${p}"
             return 0
         fi
@@ -3110,6 +3188,15 @@ get_hy_warp_mode_text() {
 get_warp_exit_info() {
     local socks_addr=""
     socks_addr=$(detect_active_warp_socks 2>/dev/null || true)
+    local has_nic=0
+    if ip link show warp >/dev/null 2>&1 || ip link show wgcf >/dev/null 2>&1; then
+        has_nic=1
+    fi
+    if [[ -z "$socks_addr" && $has_nic -eq 0 ]]; then
+        echo "未启动|未知|off"
+        return 1
+    fi
+
     local curl_proxy=()
     [[ -n "$socks_addr" ]] && curl_proxy=(-x "socks5h://${socks_addr}")
 
@@ -3316,8 +3403,20 @@ warp_install_local_proxy() {
     install_wireproxy_bin || return 1
 
     local port="${HY_WARP_SOCKS_PORT:-40000}"
-    if is_tcp_port_in_use "$port" && ! systemctl is-active --quiet hysteria-warp.service 2>/dev/null; then
-        port=40001
+    if is_tcp_port_in_use "$port" && ! is_warp_socks_port_active "$port"; then
+        local found_free="" cand_p
+        for (( cand_p = 40000; cand_p <= 40050; cand_p++ )); do
+            if ! is_tcp_port_in_use "$cand_p"; then
+                found_free="$cand_p"
+                break
+            fi
+        done
+        if [[ -z "$found_free" ]]; then
+            red "错误: 本地端口 40000-40050 均已被其他程序占用，无法启动 WARP SOCKS5 代理！"
+            return 1
+        fi
+        yellow "提示: 原首选端口 ${port} 已被其他程序占用，已自动切换至空闲端口 ${found_free}。"
+        port="$found_free"
     fi
 
     green "正在向 Cloudflare 注册免费 WARP 账户并生成配置..."
@@ -3331,9 +3430,13 @@ warp_install_local_proxy() {
     fi
 
     save_meta
-    local info ip_now loc_now w_st
-    info=$(get_warp_exit_info)
-    IFS='|' read -r ip_now loc_now w_st <<< "$info"
+    local info="" ip_now="获取失败" loc_now="未知" w_st="off" retry_i
+    for (( retry_i = 1; retry_i <= 3; retry_i++ )); do
+        info=$(get_warp_exit_info || true)
+        IFS='|' read -r ip_now loc_now w_st <<< "$info"
+        [[ "$w_st" == "on" || "$w_st" == "plus" ]] && break
+        (( retry_i < 3 )) && sleep 1.5
+    done
     green "轻量 WARP SOCKS5 代理启动成功！监听: 127.0.0.1:${port}"
     echo -e " 当前 WARP 出口 IP : ${CYAN}${ip_now}${PLAIN} (地区: ${loc_now} / 状态: warp=${w_st})"
 }
@@ -3357,17 +3460,59 @@ warp_rotate_ip() {
         sleep 2
 
         local check_info check_ip
-        check_info=$(get_warp_exit_info)
+        check_info=$(get_warp_exit_info || true)
         check_ip="${check_info%%|*}"
         if [[ "$check_ip" == "$old_ip" && -f "$WARP_CONF" ]]; then
-            local next_ep="${ep_pool[$((WARP_ROTATE_IDX % ${#ep_pool[@]}))]}"
-            WARP_ROTATE_IDX=$((WARP_ROTATE_IDX + 1))
+            local cur_ep="${HY_WARP_ENDPOINT:-}"
+            [[ -z "$cur_ep" ]] && cur_ep=$(awk -F'= ' '/^Endpoint[[:space:]]*=/{print $2; exit}' "$WARP_CONF" 2>/dev/null || true)
+            local pool_len="${#ep_pool[@]}" cur_idx=-1 idx_i next_ep=""
+            for (( idx_i = 0; idx_i < pool_len; idx_i++ )); do
+                if [[ "${ep_pool[$idx_i]}" == "$cur_ep" ]]; then
+                    cur_idx="$idx_i"
+                    break
+                fi
+            done
+            if (( cur_idx >= 0 )); then
+                WARP_ROTATE_IDX=$(( (cur_idx + 1) % pool_len ))
+            fi
+            local step_i
+            for (( step_i = 0; step_i < pool_len; step_i++ )); do
+                local cand_ep="${ep_pool[$(( (WARP_ROTATE_IDX + step_i) % pool_len ))]}"
+                if [[ "$cand_ep" != "$cur_ep" ]]; then
+                    next_ep="$cand_ep"
+                    WARP_ROTATE_IDX=$(( (WARP_ROTATE_IDX + step_i + 1) % pool_len ))
+                    break
+                fi
+            done
+            [[ -z "$next_ep" ]] && next_ep="${ep_pool[0]}"
+
             yellow "检测到出口 IP 未变化，自动轮换 Cloudflare 边缘 Endpoint (${next_ep})..."
             sed -i -E "s|^Endpoint = .*|Endpoint = ${next_ep}|" "$WARP_CONF"
-            HY_WARP_ENDPOINT="$next_ep"
-            save_meta 2>/dev/null || true
             systemctl restart hysteria-warp.service
             sleep 2
+
+            local verify_info verify_st
+            verify_info=$(get_warp_exit_info || true)
+            verify_st="${verify_info##*|}"
+            if [[ "$verify_st" != "on" && "$verify_st" != "plus" ]]; then
+                sleep 1.5
+                verify_info=$(get_warp_exit_info || true)
+                verify_st="${verify_info##*|}"
+            fi
+
+            if [[ "$verify_st" == "on" || "$verify_st" == "plus" ]]; then
+                HY_WARP_ENDPOINT="$next_ep"
+                save_meta 2>/dev/null || true
+            else
+                yellow "警告: 切换至 ${next_ep} 后 WARP 握手失败 (warp=${verify_st:-off})，正在回滚至原 Endpoint (${cur_ep})..."
+                if [[ -n "$cur_ep" ]]; then
+                    sed -i -E "s|^Endpoint = .*|Endpoint = ${cur_ep}|" "$WARP_CONF"
+                    HY_WARP_ENDPOINT="$cur_ep"
+                    save_meta 2>/dev/null || true
+                    systemctl restart hysteria-warp.service
+                    sleep 2
+                fi
+            fi
         fi
     elif command -v warp-cli >/dev/null 2>&1 && systemctl is-active --quiet warp-svc 2>/dev/null; then
         yellow "正在重连 Cloudflare warp-cli 刷新出口 IP..."
@@ -3398,8 +3543,18 @@ check_warp_exit_quality() {
     [[ -n "$socks_addr" ]] && cp=(-x "socks5h://${socks_addr}")
 
     local info ip_now loc_now w_st
-    info=$(get_warp_exit_info)
+    info=$(get_warp_exit_info || true)
     IFS='|' read -r ip_now loc_now w_st <<< "$info"
+
+    local ok_warp=0
+    [[ "$w_st" == "on" || "$w_st" == "plus" ]] && ok_warp=1
+
+    if [[ $ok_warp -ne 1 ]]; then
+        echo -e " 出口 IP : ${RED}${ip_now}${PLAIN} (${loc_now} / warp=${w_st})"
+        red " 警告: 当前流量未真正通过 WARP 隧道 (warp=${w_st})，已中止质量判定以防直连 IP 误判！"
+        WARP_LAST_QUALITY="0:0:0:0"
+        return 1
+    fi
 
     local c_google c_openai c_claude c_nf
     c_google=$(curl -s -o /dev/null -w '%{http_code}' "${cp[@]}" --connect-timeout 4 -m 6 "https://www.google.com/generate_204" 2>/dev/null || echo "000")
@@ -3409,13 +3564,13 @@ check_warp_exit_quality() {
 
     local ok_google=0 ok_ai=0 ok_nf=0
     [[ "$c_google" == "204" ]] && ok_google=1
-    [[ "$c_openai" =~ ^(200|301|302|404)$ && "$c_claude" =~ ^(200|301|302|404)$ ]] && ok_ai=1
+    [[ "$c_openai" =~ ^(200|301|302)$ && "$c_claude" =~ ^(200|301|302)$ ]] && ok_ai=1
     [[ "$c_nf" == "200" ]] && ok_nf=1
 
     echo -e " 出口 IP : ${CYAN}${ip_now}${PLAIN} (${loc_now} / warp=${w_st})"
     echo -e " 连通性  : Google=$([[ $ok_google -eq 1 ]] && echo -e "${GREEN}正常(204)${PLAIN}" || echo -e "${RED}受限(${c_google})${PLAIN}") | ChatGPT/Claude=$([[ $ok_ai -eq 1 ]] && echo -e "${GREEN}通行(${c_openai}/${c_claude})${PLAIN}" || echo -e "${RED}拦截(${c_openai}/${c_claude})${PLAIN}") | Netflix=$([[ $ok_nf -eq 1 ]] && echo -e "${GREEN}完整解锁(200)${PLAIN}" || echo -e "${YELLOW}仅自制/受限(${c_nf})${PLAIN}")"
 
-    WARP_LAST_QUALITY="${ok_google}:${ok_ai}:${ok_nf}"
+    WARP_LAST_QUALITY="${ok_warp}:${ok_google}:${ok_ai}:${ok_nf}"
 }
 
 # 自动循环刷取高质量 WARP 出口 IP
@@ -3427,6 +3582,7 @@ warp_auto_hunt_clean_ip() {
 
     echo ""
     cyan "--- 自动优选高质量 WARP 出口 IP (循环刷新直到达标) ---"
+    yellow "提示: 免费 WARP 出口为 Cloudflare 共享代理段 (AS13335)，适用于 AI/Google/流媒体等常规站点；对 Talkatone 等强反代理风控应用可能依然受限。"
     echo -e " ${GREEN}1.${PLAIN} Google 无验证码 + ChatGPT/Claude AI 可用 (推荐)"
     echo -e " ${GREEN}2.${PLAIN} 完整解锁 Netflix 非自制剧 (HTTP 200)"
     echo -e " ${GREEN}3.${PLAIN} 全部通过 (Google + AI + Netflix 全绿)"
@@ -3436,18 +3592,20 @@ warp_auto_hunt_clean_ip() {
     read -rp "请输入最大尝试次数 [1-30] (回车默认 10): " max_tries </dev/tty
     [[ ! "$max_tries" =~ ^[0-9]+$ || "$max_tries" -lt 1 ]] && max_tries=10
 
-    local attempt g_ok a_ok n_ok matched=0
+    local attempt w_ok g_ok a_ok n_ok matched=0
     for (( attempt = 1; attempt <= max_tries; attempt++ )); do
         echo ""
         cyan "[第 ${attempt}/${max_tries} 次检测]"
-        check_warp_exit_quality
-        IFS=':' read -r g_ok a_ok n_ok <<< "$WARP_LAST_QUALITY"
+        check_warp_exit_quality || true
+        IFS=':' read -r w_ok g_ok a_ok n_ok <<< "$WARP_LAST_QUALITY"
 
-        case "$target_mode" in
-            1) [[ "$g_ok" == "1" && "$a_ok" == "1" ]] && matched=1 ;;
-            2) [[ "$n_ok" == "1" ]] && matched=1 ;;
-            3) [[ "$g_ok" == "1" && "$a_ok" == "1" && "$n_ok" == "1" ]] && matched=1 ;;
-        esac
+        if [[ "$w_ok" == "1" ]]; then
+            case "$target_mode" in
+                1) [[ "$g_ok" == "1" && "$a_ok" == "1" ]] && matched=1 ;;
+                2) [[ "$n_ok" == "1" ]] && matched=1 ;;
+                3) [[ "$g_ok" == "1" && "$a_ok" == "1" && "$n_ok" == "1" ]] && matched=1 ;;
+            esac
+        fi
 
         if [[ $matched -eq 1 ]]; then
             green "已成功锁定高质量 WARP 出口 IP！"
@@ -3474,47 +3632,110 @@ warp_optimize_endpoint() {
         "188.114.98.1:2408"  "188.114.99.1:4500"
     )
 
-    local tmp_res="/tmp/warp_ep.$$"
-    rm -f "$tmp_res"
-    local ep ip_only
+    local tmp_dir="/tmp/warp_ep.$$"
+    rm -rf "$tmp_dir"
+    mkdir -p "$tmp_dir"
+    local ep ip_only idx=0
     for ep in "${candidates[@]}"; do
         ip_only="${ep%%:*}"
+        idx=$((idx + 1))
         (
             local rtt=""
             rtt=$(ping -c 3 -W 1 -q "$ip_only" 2>/dev/null | awk -F'/' '/rtt|round-trip/{print $5}')
             if [[ -n "$rtt" ]]; then
-                printf '%s %s\n' "$rtt" "$ep" >> "$tmp_res"
+                printf '%s %s\n' "$rtt" "$ep" > "${tmp_dir}/${idx}.res"
             fi
         ) &
     done
     wait 2>/dev/null || true
 
-    if [[ ! -s "$tmp_res" ]]; then
-        rm -f "$tmp_res"
+    local sorted_res=""
+    if ls "${tmp_dir}"/*.res >/dev/null 2>&1; then
+        sorted_res=$(cat "${tmp_dir}"/*.res | sort -n)
+    fi
+    rm -rf "$tmp_dir"
+
+    if [[ -z "$sorted_res" ]]; then
         red "所有候选节点 ICMP 测速均未响应（可能机房禁 ping），保持当前 Endpoint 不变。"
         return 1
     fi
 
     echo ""
     cyan "延迟最低的 Top 5 WARP 入口 Endpoint:"
-    sort -n "$tmp_res" | head -n 5 | awk '{printf "  %d. %-24s  平均延迟: %.2f ms\n", NR, $2, $1}'
+    head -n 5 <<< "$sorted_res" | awk '{printf "  %d. %-24s  平均延迟: %.2f ms\n", NR, $2, $1}'
 
-    local best_ep
-    best_ep=$(sort -n "$tmp_res" | head -n 1 | awk '{print $2}')
-    rm -f "$tmp_res"
+    local prev_ep="${HY_WARP_ENDPOINT:-}"
+    if [[ -f "$WARP_CONF" ]]; then
+        local conf_ep
+        conf_ep=$(awk -F'= ' '/^Endpoint[[:space:]]*=/{print $2; exit}' "$WARP_CONF" 2>/dev/null || true)
+        [[ -n "$conf_ep" ]] && prev_ep="$conf_ep"
+    elif [[ -f /etc/wireguard/warp.conf ]]; then
+        local wg_ep
+        wg_ep=$(awk -F'= ' '/^Endpoint[[:space:]]*=/{print $2; exit}' /etc/wireguard/warp.conf 2>/dev/null || true)
+        [[ -n "$wg_ep" ]] && prev_ep="$wg_ep"
+    fi
 
-    if [[ -n "$best_ep" ]]; then
-        HY_WARP_ENDPOINT="$best_ep"
-        save_meta 2>/dev/null || true
+    local -a top_eps=()
+    local line_ep
+    while IFS= read -r line_ep; do
+        [[ -n "$line_ep" ]] && top_eps+=("$line_ep")
+    done < <(head -n 3 <<< "$sorted_res" | awk '{print $2}')
+
+    if [[ ! -f "$WARP_CONF" && ! -f /etc/wireguard/warp.conf ]]; then
+        if [[ -n "${top_eps[0]:-}" ]]; then
+            HY_WARP_ENDPOINT="${top_eps[0]}"
+            save_meta 2>/dev/null || true
+            green "已记录最优 Endpoint: ${top_eps[0]}"
+        fi
+        return 0
+    fi
+
+    local applied_ep="" cand_ep verify_info verify_st w_try
+    for cand_ep in "${top_eps[@]}"; do
+        cyan "正在实测 WireGuard 握手: ${cand_ep} ..."
         if [[ -f "$WARP_CONF" ]]; then
-            sed -i -E "s|^Endpoint = .*|Endpoint = ${best_ep}|" "$WARP_CONF"
+            sed -i -E "s|^Endpoint = .*|Endpoint = ${cand_ep}|" "$WARP_CONF"
             systemctl restart hysteria-warp.service >/dev/null 2>&1 || true
         fi
         if [[ -f /etc/wireguard/warp.conf ]]; then
-            sed -i -E "s|^Endpoint = .*|Endpoint = ${best_ep}|" /etc/wireguard/warp.conf
+            sed -i -E "s|^Endpoint = .*|Endpoint = ${cand_ep}|" /etc/wireguard/warp.conf
             systemctl restart wg-quick@warp >/dev/null 2>&1 || true
         fi
-        green "已自动应用最优 Endpoint: ${best_ep}"
+
+        verify_st="off"
+        for (( w_try = 0; w_try < 3; w_try++ )); do
+            sleep 1
+            verify_info=$(get_warp_exit_info || true)
+            verify_st="${verify_info##*|}"
+            [[ "$verify_st" == "on" || "$verify_st" == "plus" ]] && break
+        done
+
+        if [[ "$verify_st" == "on" || "$verify_st" == "plus" ]]; then
+            applied_ep="$cand_ep"
+            break
+        fi
+        yellow "候选 Endpoint ${cand_ep} 握手失败 (warp=${verify_st:-off})，继续尝试下一个..."
+    done
+
+    if [[ -n "$applied_ep" ]]; then
+        HY_WARP_ENDPOINT="$applied_ep"
+        save_meta 2>/dev/null || true
+        green "已自动应用并验证最优 Endpoint: ${applied_ep} (warp=${verify_st})"
+    else
+        red "Top 3 低延迟节点 WireGuard 握手均未通过，正在恢复原 Endpoint (${prev_ep:-未知})..."
+        if [[ -n "$prev_ep" ]]; then
+            if [[ -f "$WARP_CONF" ]]; then
+                sed -i -E "s|^Endpoint = .*|Endpoint = ${prev_ep}|" "$WARP_CONF"
+                systemctl restart hysteria-warp.service >/dev/null 2>&1 || true
+            fi
+            if [[ -f /etc/wireguard/warp.conf ]]; then
+                sed -i -E "s|^Endpoint = .*|Endpoint = ${prev_ep}|" /etc/wireguard/warp.conf
+                systemctl restart wg-quick@warp >/dev/null 2>&1 || true
+            fi
+            HY_WARP_ENDPOINT="$prev_ep"
+            save_meta 2>/dev/null || true
+        fi
+        return 1
     fi
 }
 
@@ -3665,6 +3886,41 @@ build_warp_acl_match_expr() {
     printf '%s' "$expr"
 }
 
+build_warp_acl_inline_lines() {
+    ensure_warp_rules_file
+    local raw_line norm item
+    declare -A seen_inline=()
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        norm=$(normalize_warp_rule_entry "$raw_line" 2>/dev/null || true)
+        [[ -z "$norm" ]] && continue
+        [[ -n "${seen_inline[$norm]:-}" ]] && continue
+        seen_inline["$norm"]=1
+
+        if [[ "$norm" == geosite:* ]]; then
+            item="warp(geosite:${norm#geosite:})"
+        elif [[ "$norm" == geoip:* ]]; then
+            item="warp(geoip:${norm#geoip:})"
+        elif [[ "$norm" == domain:* ]]; then
+            item="warp(${norm#domain:})"
+        elif [[ "$norm" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]{1,2})?$ ]]; then
+            if [[ "$norm" == */* ]]; then
+                item="warp(${norm})"
+            else
+                item="warp(${norm}/32)"
+            fi
+        elif [[ "$norm" == *:* ]]; then
+            if [[ "$norm" == */* ]]; then
+                item="warp(${norm})"
+            else
+                item="warp(${norm}/128)"
+            fi
+        else
+            item="warp(suffix:${norm})"
+        fi
+        printf '%s\n' "$item"
+    done < "$WARP_RULES_FILE"
+}
+
 reload_warp_split_if_active() {
     if [[ "${HY_WARP_MODE:-off}" == "split" ]]; then
         rebuild_configs "$HY_PORT" "${HY_HOP_END:-}"
@@ -3771,13 +4027,34 @@ warp_manage_rules_menu() {
                 read -rp "请输入要删除的规则编号或域名关键字 (如 9 或 google.com，多个用逗号分隔): " del_input </dev/tty
                 [[ -z "${del_input// /}" ]] && continue
 
+                local -a del_raw_arr
+                IFS=',' read -ra del_raw_arr <<< "$del_input"
+                local del_specs="" d_tok d_trim d_norm
+                for d_tok in "${del_raw_arr[@]}"; do
+                    d_trim="${d_tok// /}"
+                    d_trim="${d_trim//$'\t'/}"
+                    d_trim="${d_trim//$'\r'/}"
+                    [[ -z "$d_trim" ]] && continue
+                    if [[ "$d_trim" =~ ^[0-9]+$ ]]; then
+                        d_norm="$d_trim"
+                    else
+                        d_norm=$(normalize_warp_rule_entry "$d_trim" 2>/dev/null || printf '%s' "${d_trim,,}")
+                    fi
+                    if [[ -z "$del_specs" ]]; then
+                        del_specs="$d_norm"
+                    else
+                        del_specs="${del_specs},${d_norm}"
+                    fi
+                done
+                [[ -z "$del_specs" ]] && continue
+
                 local tmp_rules="/tmp/warp_rules_del.$$"
-                awk -v specs="$del_input" '
+                awk -v specs="$del_specs" '
                     BEGIN {
                         n = split(specs, arr, ",")
                         for (i = 1; i <= n; i++) {
                             gsub(/^[ \t\r]+|[ \t\r]+$/, "", arr[i])
-                            if (arr[i] != "") targets[arr[i]] = 1
+                            if (arr[i] != "") targets[tolower(arr[i])] = 1
                         }
                         idx = 0; removed = 0
                     }
@@ -3792,7 +4069,7 @@ warp_manage_rules_menu() {
                         }
                         idx++
                         idx_str = idx ""
-                        if ((idx_str in targets) || (clean in targets)) {
+                        if ((idx_str in targets) || (tolower(clean) in targets)) {
                             removed++
                             next
                         }
