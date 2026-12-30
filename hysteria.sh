@@ -11,7 +11,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="3.3.2"
+SCRIPT_VERSION="3.4.0"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -34,6 +34,7 @@ SCRIPT_UPDATE_TIMER="/etc/systemd/system/hysteria-script-update.timer"
 WARP_BIN="/usr/local/bin/wireproxy"
 WARP_CONF="${CONF_DIR}/warp.conf"
 WARP_RULES_FILE="${CONF_DIR}/warp_rules.list"
+ISP_RULES_FILE="${CONF_DIR}/isp_rules.list"
 WARP_SERVICE="/etc/systemd/system/hysteria-warp.service"
 WARP_SOCKS_PORT="40000"
 SYSCTL_FILE="/etc/sysctl.d/99-hysteria.conf"
@@ -501,6 +502,8 @@ fix_conf_permissions() {
     fi
     chmod 750 "$CONF_DIR" "$ACME_DIR" 2>/dev/null || true
     [[ -f "$CONF_FILE" ]] && chmod 640 "$CONF_FILE" 2>/dev/null || true
+    [[ -f "$WARP_RULES_FILE" ]] && chmod 640 "$WARP_RULES_FILE" 2>/dev/null || true
+    [[ -f "$ISP_RULES_FILE" ]] && chmod 640 "$ISP_RULES_FILE" 2>/dev/null || true
     if [[ -f "$META_FILE" ]]; then
         chown root:root "$META_FILE" 2>/dev/null || true
         chmod 600 "$META_FILE" 2>/dev/null || true
@@ -1034,6 +1037,12 @@ load_meta() {
         HY_WARP_SOCKS_PORT="${HY_WARP_SOCKS_PORT:-40000}"
         HY_WARP_ENDPOINT="${HY_WARP_ENDPOINT:-162.159.192.1:2408}"
         HY_WARP_CUSTOM_DOMAINS="${HY_WARP_CUSTOM_DOMAINS:-}"
+        HY_ISP_MODE="${HY_ISP_MODE:-off}"
+        HY_ISP_PROTO="${HY_ISP_PROTO:-socks5}"
+        HY_ISP_HOST="${HY_ISP_HOST:-}"
+        HY_ISP_PORT="${HY_ISP_PORT:-}"
+        HY_ISP_USER="${HY_ISP_USER:-}"
+        HY_ISP_PASS="${HY_ISP_PASS:-}"
         return 0
     fi
     return 1
@@ -1074,6 +1083,12 @@ HY_WARP_SOCKS_ADDR=$(printf '%q' "${HY_WARP_SOCKS_ADDR:-127.0.0.1:40000}")
 HY_WARP_SOCKS_PORT=$(printf '%q' "${HY_WARP_SOCKS_PORT:-40000}")
 HY_WARP_ENDPOINT=$(printf '%q' "${HY_WARP_ENDPOINT:-162.159.192.1:2408}")
 HY_WARP_CUSTOM_DOMAINS=$(printf '%q' "${HY_WARP_CUSTOM_DOMAINS:-}")
+HY_ISP_MODE=$(printf '%q' "${HY_ISP_MODE:-off}")
+HY_ISP_PROTO=$(printf '%q' "${HY_ISP_PROTO:-socks5}")
+HY_ISP_HOST=$(printf '%q' "${HY_ISP_HOST:-}")
+HY_ISP_PORT=$(printf '%q' "${HY_ISP_PORT:-}")
+HY_ISP_USER=$(printf '%q' "${HY_ISP_USER:-}")
+HY_ISP_PASS=$(printf '%q' "${HY_ISP_PASS:-}")
 EOF
     chmod 600 "$META_FILE"
 }
@@ -1184,76 +1199,132 @@ rebuild_configs() {
             echo "    rewriteHost: true"
         fi
 
+        local isp_mode="${HY_ISP_MODE:-off}"
         local warp_mode="${HY_WARP_MODE:-off}"
+
+        if [[ "$isp_mode" == "global" || "$isp_mode" == "split" ]]; then
+            if ! is_isp_configured; then
+                yellow "提示: 静态 ISP 代理参数未完整配置，已自动回退关闭静态 ISP。" >&2
+                isp_mode="off"
+            fi
+        fi
+
         local warp_socks="${HY_WARP_SOCKS_ADDR:-127.0.0.1:40000}"
+        local esc_warp_socks=""
         if [[ "$warp_mode" == "global" || "$warp_mode" == "split" ]]; then
             local detected_socks=""
             detected_socks=$(detect_active_warp_socks 2>/dev/null || true)
             [[ -n "$detected_socks" ]] && warp_socks="$detected_socks"
-            local esc_warp_socks
             esc_warp_socks=$(yaml_escape "$warp_socks")
+        fi
 
-            if [[ "$warp_mode" == "global" ]]; then
-                echo ""
-                echo "outbounds:"
-                echo "  - name: warp"
-                echo "    type: socks5"
-                echo "    socks5:"
-                echo "      addr: \"${esc_warp_socks}\""
-                echo "  - name: direct"
-                echo "    type: direct"
-            elif [[ "$warp_mode" == "split" ]]; then
-                ensure_warp_rules_file
-                local core_ver="" use_legacy_acl=0
-                core_ver=$(get_local_core_version 2>/dev/null || true)
-                if [[ -n "$core_ver" ]] && version_gt "2.14.0" "$core_ver"; then
-                    use_legacy_acl=1
-                fi
+        if [[ "$isp_mode" == "global" ]]; then
+            echo ""
+            echo "outbounds:"
+            emit_isp_outbound_yaml
+            echo "  - name: direct"
+            echo "    type: direct"
+        elif [[ "$warp_mode" == "global" && "$isp_mode" == "off" ]]; then
+            echo ""
+            echo "outbounds:"
+            echo "  - name: warp"
+            echo "    type: socks5"
+            echo "    socks5:"
+            echo "      addr: \"${esc_warp_socks}\""
+            echo "  - name: direct"
+            echo "    type: direct"
+        elif [[ "$isp_mode" == "split" || "$warp_mode" == "split" ]]; then
+            local core_ver="" use_legacy_acl=0
+            core_ver=$(get_local_core_version 2>/dev/null || true)
+            if [[ -n "$core_ver" ]] && version_gt "2.14.0" "$core_ver"; then
+                use_legacy_acl=1
+            fi
 
-                local split_expr="" split_inline=""
+            local need_warp_outbound=0
+            [[ "$warp_mode" == "split" || "$warp_mode" == "global" ]] && need_warp_outbound=1
+            local default_out="direct"
+            [[ "$warp_mode" == "global" ]] && default_out="warp"
+
+            local isp_expr="" isp_inline="" warp_expr="" warp_inline=""
+            if [[ "$isp_mode" == "split" ]]; then
+                ensure_isp_rules_file
                 if [[ $use_legacy_acl -eq 1 ]]; then
-                    split_inline=$(build_warp_acl_inline_lines)
+                    isp_inline=$(build_acl_inline_lines_for_file "$ISP_RULES_FILE" "isp")
                 else
-                    split_expr=$(build_warp_acl_match_expr)
+                    isp_expr=$(build_acl_match_expr_for_file "$ISP_RULES_FILE")
                 fi
+            fi
+            if [[ "$warp_mode" == "split" ]]; then
+                ensure_warp_rules_file
+                if [[ $use_legacy_acl -eq 1 ]]; then
+                    warp_inline=$(build_acl_inline_lines_for_file "$WARP_RULES_FILE" "warp")
+                else
+                    warp_expr=$(build_acl_match_expr_for_file "$WARP_RULES_FILE")
+                fi
+            fi
 
-                echo ""
-                echo "sniff:"
-                echo "  enable: true"
-                echo "  timeout: 2s"
-                echo "  rewriteDomain: false"
-                echo "  tcpPorts: 80,443"
-                echo "  udpPorts: 443"
-                echo ""
-                echo "outbounds:"
-                echo "  - name: direct"
-                echo "    type: direct"
+            echo ""
+            echo "sniff:"
+            echo "  enable: true"
+            echo "  timeout: 2s"
+            echo "  rewriteDomain: false"
+            echo "  tcpPorts: 80,443"
+            echo "  udpPorts: 443"
+            echo ""
+            echo "outbounds:"
+            echo "  - name: direct"
+            echo "    type: direct"
+            if [[ "$isp_mode" == "split" ]]; then
+                emit_isp_outbound_yaml
+            fi
+            if [[ $need_warp_outbound -eq 1 ]]; then
                 echo "  - name: warp"
                 echo "    type: socks5"
                 echo "    socks5:"
                 echo "      addr: \"${esc_warp_socks}\""
-                echo ""
-                echo "acl:"
-                if [[ $use_legacy_acl -eq 1 ]]; then
-                    echo "  inline:"
-                    if [[ -n "$split_inline" ]]; then
+            fi
+            echo ""
+            echo "acl:"
+            if [[ $use_legacy_acl -eq 1 ]]; then
+                echo "  inline:"
+                if [[ "$isp_mode" == "split" ]]; then
+                    if [[ -n "$isp_inline" ]]; then
                         while IFS= read -r inline_rule; do
                             [[ -n "$inline_rule" ]] && echo "    - ${inline_rule}"
-                        done <<< "$split_inline"
+                        done <<< "$isp_inline"
                     else
-                        yellow "提示: 当前 WARP 分流规则为空，所有流量将走 VPS 原生直连。" >&2
+                        yellow "提示: 当前静态 ISP 分流规则为空，暂不会命中静态 ISP 出口。" >&2
                     fi
-                    echo "    - direct(all)"
-                else
-                    echo "  rules:"
-                    if [[ -n "$split_expr" ]]; then
-                        echo "    - outbound: warp"
-                        echo "      match: ${split_expr}"
-                    else
-                        yellow "提示: 当前 WARP 分流规则为空，所有流量将走 VPS 原生直连。" >&2
-                    fi
-                    echo "    - outbound: direct"
                 fi
+                if [[ "$warp_mode" == "split" ]]; then
+                    if [[ -n "$warp_inline" ]]; then
+                        while IFS= read -r inline_rule; do
+                            [[ -n "$inline_rule" ]] && echo "    - ${inline_rule}"
+                        done <<< "$warp_inline"
+                    else
+                        yellow "提示: 当前 WARP 分流规则为空，所有未匹配流量将走 ${default_out}。" >&2
+                    fi
+                fi
+                echo "    - ${default_out}(all)"
+            else
+                echo "  rules:"
+                if [[ "$isp_mode" == "split" ]]; then
+                    if [[ -n "$isp_expr" ]]; then
+                        echo "    - outbound: isp"
+                        echo "      match: ${isp_expr}"
+                    else
+                        yellow "提示: 当前静态 ISP 分流规则为空，暂不会命中静态 ISP 出口。" >&2
+                    fi
+                fi
+                if [[ "$warp_mode" == "split" ]]; then
+                    if [[ -n "$warp_expr" ]]; then
+                        echo "    - outbound: warp"
+                        echo "      match: ${warp_expr}"
+                    else
+                        yellow "提示: 当前 WARP 分流规则为空，所有未匹配流量将走 ${default_out}。" >&2
+                    fi
+                fi
+                echo "    - outbound: ${default_out}"
             fi
         fi
     } > "$CONF_FILE"
@@ -2323,6 +2394,7 @@ action_health_check() {
     fi
     echo -e " 8. 本机防火墙 : ${CYAN}${fw_info}${PLAIN}"
     echo -e " 9. WARP 出口  : $(get_hy_warp_mode_text) | 引擎: $(get_warp_status_text)"
+    echo -e "10. 静态 ISP   : $(get_isp_mode_text)"
     echo "================================================================================"
 }
 
@@ -2712,7 +2784,10 @@ action_show_conf() {
         echo -e " 伪装站点 : ${YELLOW}https://${HY_MASQ_SITE}${PLAIN}"
     fi
     if [[ "${HY_WARP_MODE:-off}" != "off" ]]; then
-        echo -e " 出口路由 : $(get_hy_warp_mode_text) (${CYAN}${HY_WARP_SOCKS_ADDR:-127.0.0.1:40000}${PLAIN})"
+        echo -e " WARP 出口: $(get_hy_warp_mode_text) (${CYAN}${HY_WARP_SOCKS_ADDR:-127.0.0.1:40000}${PLAIN})"
+    fi
+    if [[ "${HY_ISP_MODE:-off}" != "off" ]]; then
+        echo -e " 静态 ISP : $(get_isp_mode_text)"
     fi
     echo "--------------------------------------------------------------------------------"
     echo -e " 客户端配置路径:"
@@ -3843,8 +3918,9 @@ normalize_warp_rule_entry() {
     fi
 }
 
-get_warp_rules_count() {
-    ensure_warp_rules_file
+get_rules_count_for_file() {
+    local target_file="$1"
+    [[ -f "$target_file" ]] || { echo 0; return 0; }
     awk '
         {
             sub(/#.*$/, "")
@@ -3852,11 +3928,17 @@ get_warp_rules_count() {
             if ($0 != "") cnt++
         }
         END { print cnt + 0 }
-    ' "$WARP_RULES_FILE"
+    ' "$target_file"
 }
 
-build_warp_acl_match_expr() {
+get_warp_rules_count() {
     ensure_warp_rules_file
+    get_rules_count_for_file "$WARP_RULES_FILE"
+}
+
+build_acl_match_expr_for_file() {
+    local target_file="$1"
+    [[ -f "$target_file" ]] || return 0
     local expr="" raw_line norm term
     declare -A seen_terms=()
     while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
@@ -3882,12 +3964,19 @@ build_warp_acl_match_expr() {
         else
             expr="${expr} || ${term}"
         fi
-    done < "$WARP_RULES_FILE"
+    done < "$target_file"
     printf '%s' "$expr"
 }
 
-build_warp_acl_inline_lines() {
+build_warp_acl_match_expr() {
     ensure_warp_rules_file
+    build_acl_match_expr_for_file "$WARP_RULES_FILE"
+}
+
+build_acl_inline_lines_for_file() {
+    local target_file="$1"
+    local outbound_name="${2:-warp}"
+    [[ -f "$target_file" ]] || return 0
     local raw_line norm item
     declare -A seen_inline=()
     while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
@@ -3897,28 +3986,680 @@ build_warp_acl_inline_lines() {
         seen_inline["$norm"]=1
 
         if [[ "$norm" == geosite:* ]]; then
-            item="warp(geosite:${norm#geosite:})"
+            item="${outbound_name}(geosite:${norm#geosite:})"
         elif [[ "$norm" == geoip:* ]]; then
-            item="warp(geoip:${norm#geoip:})"
+            item="${outbound_name}(geoip:${norm#geoip:})"
         elif [[ "$norm" == domain:* ]]; then
-            item="warp(${norm#domain:})"
+            item="${outbound_name}(${norm#domain:})"
         elif [[ "$norm" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]{1,2})?$ ]]; then
             if [[ "$norm" == */* ]]; then
-                item="warp(${norm})"
+                item="${outbound_name}(${norm})"
             else
-                item="warp(${norm}/32)"
+                item="${outbound_name}(${norm}/32)"
             fi
         elif [[ "$norm" == *:* ]]; then
             if [[ "$norm" == */* ]]; then
-                item="warp(${norm})"
+                item="${outbound_name}(${norm})"
             else
-                item="warp(${norm}/128)"
+                item="${outbound_name}(${norm}/128)"
             fi
         else
-            item="warp(suffix:${norm})"
+            item="${outbound_name}(suffix:${norm})"
         fi
         printf '%s\n' "$item"
-    done < "$WARP_RULES_FILE"
+    done < "$target_file"
+}
+
+build_warp_acl_inline_lines() {
+    ensure_warp_rules_file
+    build_acl_inline_lines_for_file "$WARP_RULES_FILE" "warp"
+}
+
+# -------------------- 静态 ISP / 自定义落地代理与智能分流模块 --------------------
+
+format_host_port() {
+    local host="$1"
+    local port="$2"
+    if [[ "$host" == *:* && "$host" != \[*\] ]]; then
+        printf '[%s]:%s' "$host" "$port"
+    else
+        printf '%s:%s' "$host" "$port"
+    fi
+}
+
+is_isp_configured() {
+    local proto="${HY_ISP_PROTO:-socks5}"
+    local host="${HY_ISP_HOST:-}"
+    local port="${HY_ISP_PORT:-}"
+    [[ "$proto" == "socks5" || "$proto" == "http" ]] || return 1
+    [[ -n "$host" ]] || return 1
+    is_valid_port "$port" || return 1
+    return 0
+}
+
+emit_isp_outbound_yaml() {
+    local proto="${HY_ISP_PROTO:-socks5}"
+    local host="${HY_ISP_HOST:-}"
+    local port="${HY_ISP_PORT:-}"
+    local user="${HY_ISP_USER:-}"
+    local pass="${HY_ISP_PASS:-}"
+    local hp
+    hp=$(format_host_port "$host" "$port")
+
+    echo "  - name: isp"
+    if [[ "$proto" == "http" ]]; then
+        local url_auth=""
+        if [[ -n "$user" && -n "$pass" ]]; then
+            url_auth="$(urlencode "$user"):$(urlencode "$pass")@"
+        elif [[ -n "$user" ]]; then
+            url_auth="$(urlencode "$user")@"
+        fi
+        local full_url="http://${url_auth}${hp}"
+        echo "    type: http"
+        echo "    http:"
+        echo "      url: \"$(yaml_escape "$full_url")\""
+    else
+        echo "    type: socks5"
+        echo "    socks5:"
+        echo "      addr: \"$(yaml_escape "$hp")\""
+        if [[ -n "$user" ]]; then
+            echo "      username: \"$(yaml_escape "$user")\""
+        fi
+        if [[ -n "$pass" ]]; then
+            echo "      password: \"$(yaml_escape "$pass")\""
+        fi
+    fi
+}
+
+ensure_isp_rules_file() {
+    if [[ ! -f "$ISP_RULES_FILE" ]]; then
+        mkdir -p "$CONF_DIR"
+        cat > "$ISP_RULES_FILE" << 'EOF'
+# Hysteria 2 静态 ISP / 自定义落地代理智能分流规则 (每行一条，# 开头为注释，修改后重载生效)
+# 优先级: 静态 ISP 规则 (isp) > WARP 规则 (warp) > 默认直连 (direct)
+# 支持格式:
+#   1) 域名后缀 (匹配主域名及所有子域名): talkatone.com
+#   2) 通配或精确域名: domain:*.example.com 或 domain:exact.example.com
+#   3) IP 或 CIDR 网段: 1.1.1.1 或 69.46.75.0/24
+#   4) GeoSite / GeoIP 分类: geosite:netflix 或 geoip:us
+EOF
+        chmod 640 "$ISP_RULES_FILE" 2>/dev/null || true
+        fix_conf_permissions 2>/dev/null || true
+    fi
+}
+
+get_isp_rules_count() {
+    ensure_isp_rules_file
+    get_rules_count_for_file "$ISP_RULES_FILE"
+}
+
+get_isp_mode_text() {
+    if ! is_isp_configured; then
+        echo -e "${YELLOW}未配置${PLAIN}"
+        return 0
+    fi
+    local proto_u="${HY_ISP_PROTO^^}"
+    local hp
+    hp=$(format_host_port "$HY_ISP_HOST" "$HY_ISP_PORT")
+    local cnt=0
+    cnt=$(get_isp_rules_count 2>/dev/null || echo 0)
+    case "${HY_ISP_MODE:-off}" in
+        split)  echo -e "${GREEN}智能分流${PLAIN} (${CYAN}${proto_u} ${hp}${PLAIN} / ${GREEN}${cnt}条规则${PLAIN})" ;;
+        global) echo -e "${CYAN}全局走静态 ISP${PLAIN} (${CYAN}${proto_u} ${hp}${PLAIN})" ;;
+        *)      echo -e "${YELLOW}已关闭${PLAIN} (已配置 ${proto_u} ${hp})" ;;
+    esac
+}
+
+append_talkatone_preset_to_isp_rules() {
+    ensure_isp_rules_file
+    local -a preset=(
+        "talkatone.com"
+        "tktn.at"
+        "tktn.be"
+        "agora.io"
+        "edge.v.at"
+        "50.117.27.0/24"
+        "69.46.75.0/24"
+        "205.164.56.0/24"
+        "63.251.124.0/24"
+    )
+    local added=0 skipped=0 entry
+    for entry in "${preset[@]}"; do
+        if awk -v target="$entry" '
+            {
+                sub(/#.*$/, "")
+                gsub(/^[ \t\r]+|[ \t\r]+$/, "")
+                if (tolower($0) == tolower(target)) found = 1
+            }
+            END { exit !found }
+        ' "$ISP_RULES_FILE"; then
+            skipped=$((skipped + 1))
+        else
+            echo "$entry" >> "$ISP_RULES_FILE"
+            added=$((added + 1))
+        fi
+    done
+    chmod 640 "$ISP_RULES_FILE" 2>/dev/null || true
+    fix_conf_permissions 2>/dev/null || true
+    green "Talkatone 模板追加完成: 新增 ${added} 条，已存在跳过 ${skipped} 条。"
+    if [[ $added -gt 0 && "${HY_ISP_MODE:-off}" == "split" ]]; then
+        reload_isp_split_if_active
+    fi
+}
+
+reload_isp_split_if_active() {
+    if [[ "${HY_ISP_MODE:-off}" == "split" ]]; then
+        rebuild_configs "$HY_PORT" "${HY_HOP_END:-}"
+        restart_and_verify
+    fi
+}
+
+test_isp_connectivity() {
+    local proto="${1:-${HY_ISP_PROTO:-socks5}}"
+    local host="${2:-${HY_ISP_HOST:-}}"
+    local port="${3:-${HY_ISP_PORT:-}}"
+    local user="${4:-${HY_ISP_USER:-}}"
+    local pass="${5:-${HY_ISP_PASS:-}}"
+
+    if [[ -z "$host" ]] || ! is_valid_port "$port"; then
+        red "静态 ISP 主机或端口未正确配置，无法测试！"
+        return 1
+    fi
+
+    local hp
+    hp=$(format_host_port "$host" "$port")
+    local proxy_url="socks5h://${hp}"
+    [[ "$proto" == "http" ]] && proxy_url="http://${hp}"
+
+    local -a curl_args=(-x "$proxy_url" --connect-timeout 6 -m 12)
+    if [[ -n "$user" || -n "$pass" ]]; then
+        curl_args+=(--proxy-user "${user}:${pass}")
+    fi
+
+    cyan "正在通过 ${proto^^} ${hp} 实测代理连通性与出口 IP..."
+    local trace_raw="" rc=0
+    trace_raw=$(curl -sS -w $'\n__TIME__=%{time_total}' "${curl_args[@]}" "https://www.cloudflare.com/cdn-cgi/trace" 2>&1) || rc=$?
+    if [[ $rc -ne 0 || "$trace_raw" != *"ip="* ]]; then
+        red "静态 ISP 代理连接失败 (curl rc=${rc}):"
+        echo "  $(head -n 3 <<< "$trace_raw")"
+        return 1
+    fi
+
+    local exit_ip exit_loc exit_colo elapsed
+    exit_ip=$(awk -F= '/^ip=/{print $2; exit}' <<< "$trace_raw")
+    exit_loc=$(awk -F= '/^loc=/{print $2; exit}' <<< "$trace_raw")
+    exit_colo=$(awk -F= '/^colo=/{print $2; exit}' <<< "$trace_raw")
+    elapsed=$(awk -F= '/^__TIME__=/{printf "%.2fs", $2; exit}' <<< "$trace_raw")
+    green "代理连通成功！出口 IP: ${exit_ip:-未知} | 地区: ${exit_loc:-未知} (${exit_colo:-未知}) | 总耗时: ${elapsed:-未知}"
+
+    local ipapi=""
+    ipapi=$(curl -sS "${curl_args[@]}" --connect-timeout 5 -m 8 "http://ip-api.com/json/?fields=status,country,regionName,city,isp,org,as,hosting,proxy,query" 2>/dev/null || true)
+    if [[ "$ipapi" == *'"status":"success"'* ]]; then
+        echo -e " IP 属性详情 : ${CYAN}${ipapi}${PLAIN}"
+    fi
+    return 0
+}
+
+isp_prompt_configure() {
+    if ! load_meta; then
+        red "尚未安装 Hysteria 2，请先执行主菜单选项 1 完成安装！"
+        return 1
+    fi
+
+    echo ""
+    cyan "============================================================="
+    cyan "       配置静态 ISP / 自定义落地代理 (账密仅存本机 root 600)"
+    cyan "============================================================="
+    echo -e " ${GREEN}1.${PLAIN} SOCKS5 协议 (默认推荐，原生支持 TCP+UDP，Talkatone 等必选)"
+    echo -e " ${GREEN}2.${PLAIN} HTTP 协议   (仅支持 TCP，不支持 UDP)"
+
+    local def_proto_opt="1"
+    [[ "${HY_ISP_PROTO:-socks5}" == "http" ]] && def_proto_opt="2"
+    local p_choice new_proto
+    read -rp "请选择协议 [1-2] (回车默认 ${def_proto_opt}): " p_choice </dev/tty
+    [[ -z "$p_choice" ]] && p_choice="$def_proto_opt"
+    if [[ "$p_choice" == "2" ]]; then
+        new_proto="http"
+        yellow "警告: Hysteria 2 的 HTTP 出站协议层不支持 UDP！如用于 Talkatone 等语音/信令应用，强烈建议改用 SOCKS5 端口。"
+    else
+        new_proto="socks5"
+    fi
+
+    local new_host=""
+    while true; do
+        if [[ -n "${HY_ISP_HOST:-}" ]]; then
+            read -rp "请输入静态 ISP IP 或域名 (回车沿用 ${HY_ISP_HOST}): " new_host </dev/tty
+            [[ -z "$new_host" ]] && new_host="$HY_ISP_HOST"
+        else
+            read -rp "请输入静态 ISP IP 或域名: " new_host </dev/tty
+        fi
+        new_host="${new_host// /}"
+        new_host="${new_host#\[}"
+        new_host="${new_host%\]}"
+        [[ -n "$new_host" ]] && break
+        red "主机地址不能为空！"
+    done
+
+    local new_port=""
+    while true; do
+        if [[ -n "${HY_ISP_PORT:-}" ]]; then
+            read -rp "请输入端口 [1-65535] (回车沿用 ${HY_ISP_PORT}): " new_port </dev/tty
+            [[ -z "$new_port" ]] && new_port="$HY_ISP_PORT"
+        else
+            read -rp "请输入端口 [1-65535]: " new_port </dev/tty
+        fi
+        new_port="${new_port// /}"
+        is_valid_port "$new_port" && break
+        red "端口必须为 1-65535 之间的整数！"
+    done
+
+    local user_in new_user="${HY_ISP_USER:-}"
+    if [[ -n "${HY_ISP_USER:-}" ]]; then
+        read -rp "请输入用户名 (回车沿用 ${HY_ISP_USER}，输入 - 清空): " user_in </dev/tty
+        if [[ "$user_in" == "-" ]]; then
+            new_user=""
+        elif [[ -n "$user_in" ]]; then
+            new_user="$user_in"
+        fi
+    else
+        read -rp "请输入用户名 (无认证可直接回车留空): " user_in </dev/tty
+        [[ "$user_in" == "-" ]] && new_user="" || new_user="$user_in"
+    fi
+
+    local pass_in new_pass="${HY_ISP_PASS:-}"
+    if [[ -n "${HY_ISP_PASS:-}" ]]; then
+        read -rsp "请输入密码 (隐藏输入，回车沿用原密码，输入 - 清空): " pass_in </dev/tty
+        echo ""
+        if [[ "$pass_in" == "-" ]]; then
+            new_pass=""
+        elif [[ -n "$pass_in" ]]; then
+            new_pass="$pass_in"
+        fi
+    else
+        read -rsp "请输入密码 (隐藏输入，无认证可直接回车留空): " pass_in </dev/tty
+        echo ""
+        [[ "$pass_in" == "-" ]] && new_pass="" || new_pass="$pass_in"
+    fi
+
+    echo ""
+    if ! test_isp_connectivity "$new_proto" "$new_host" "$new_port" "$new_user" "$new_pass"; then
+        local save_anyway
+        read -rp "实测未连通，是否仍强制保存该配置？[y/N]: " save_anyway </dev/tty
+        if [[ "${save_anyway,,}" != "y" ]]; then
+            yellow "已放弃修改，保留原配置。"
+            return 1
+        fi
+    fi
+
+    HY_ISP_PROTO="$new_proto"
+    HY_ISP_HOST="$new_host"
+    HY_ISP_PORT="$new_port"
+    HY_ISP_USER="$new_user"
+    HY_ISP_PASS="$new_pass"
+    ensure_isp_rules_file
+    save_meta
+    fix_conf_permissions 2>/dev/null || true
+    green "静态 ISP 代理参数已安全保存至 ${META_FILE} (root:root 600)。"
+
+    if [[ "${HY_ISP_MODE:-off}" == "off" ]]; then
+        local enable_now
+        read -rp "是否立即开启静态 ISP 智能分流模式？[Y/n]: " enable_now </dev/tty
+        if [[ "${enable_now,,}" != "n" ]]; then
+            HY_ISP_MODE="split"
+            save_meta
+            rebuild_configs "$HY_PORT" "${HY_HOP_END:-}"
+            restart_and_verify
+            green "已启用静态 ISP 智能分流模式！请前往「管理静态 ISP 分流规则」添加需要走静态 ISP 的域名/IP。"
+        fi
+    else
+        rebuild_configs "$HY_PORT" "${HY_HOP_END:-}"
+        restart_and_verify
+        green "已同步更新运行中的 Hysteria 2 静态 ISP 出站配置！"
+    fi
+}
+
+isp_configure_outbound_mode() {
+    if ! load_meta; then
+        red "尚未安装 Hysteria 2，请先执行主菜单选项 1 完成安装！"
+        return 1
+    fi
+
+    ensure_isp_rules_file
+    echo ""
+    cyan "--- 切换静态 ISP 出口路由模式 ---"
+    echo -e " 当前静态 ISP 状态 : $(get_isp_mode_text)"
+    echo -e " 当前 WARP 状态    : $(get_hy_warp_mode_text)"
+    echo "----------------------------------------------------------------"
+    echo -e " ${GREEN}1.${PLAIN} 关闭静态 ISP (回退 VPS 直连，或仅保留 WARP 策略)"
+    echo -e " ${GREEN}2.${PLAIN} 静态 ISP 智能分流 (推荐：仅规则内站点走静态 ISP，其余直连/WARP)"
+    echo -e " ${GREEN}3.${PLAIN} 全局走静态 ISP (所有流量均经静态 ISP 出口，注意 WhatsApp 等可能受限)"
+    echo -e " ${GREEN}0.${PLAIN} 返回上一级"
+
+    local opt
+    read -rp "请选择 [0-3]: " opt </dev/tty
+    case "$opt" in
+        1)
+            HY_ISP_MODE="off"
+            save_meta
+            rebuild_configs "$HY_PORT" "${HY_HOP_END:-}"
+            restart_and_verify
+            green "已关闭静态 ISP 出口。"
+            ;;
+        2|3)
+            if ! is_isp_configured; then
+                yellow "尚未配置静态 ISP 代理参数，请先完成录入："
+                isp_prompt_configure || return 1
+            fi
+            if [[ "$opt" == "2" ]]; then
+                HY_ISP_MODE="split"
+            else
+                HY_ISP_MODE="global"
+                if [[ "${HY_WARP_MODE:-off}" == "global" ]]; then
+                    HY_WARP_MODE="off"
+                    yellow "提示: 已自动关闭 WARP 全局模式，避免与静态 ISP 全局冲突。"
+                fi
+            fi
+            save_meta
+            rebuild_configs "$HY_PORT" "${HY_HOP_END:-}"
+            restart_and_verify
+            green "静态 ISP 模式已切换为: $(get_isp_mode_text)"
+            ;;
+        0) return 0 ;;
+        *) red "无效选项！" ;;
+    esac
+}
+
+isp_manage_rules_menu() {
+    ensure_isp_rules_file
+    while true; do
+        local total_cnt
+        total_cnt=$(get_isp_rules_count)
+        echo ""
+        cyan "============================================================="
+        cyan "     静态 ISP 智能分流规则管理 (${ISP_RULES_FILE})"
+        cyan "============================================================="
+        echo -e " 当前生效规则数: ${GREEN}${total_cnt} 条${PLAIN}  |  静态 ISP 状态: $(get_isp_mode_text)"
+        echo -e " 优先级说明    : ${CYAN}静态 ISP 规则 > WARP 规则 > 默认直连${PLAIN}"
+        echo -e " 支持格式      : ${CYAN}域名(example.com)${PLAIN} | ${CYAN}通配(domain:*.a.com)${PLAIN} | ${CYAN}IP/CIDR${PLAIN} | ${CYAN}geosite/geoip${PLAIN}"
+        echo "-------------------------------------------------------------"
+        echo -e " ${GREEN}1.${PLAIN} 查看当前全部生效规则 (带编号)"
+        echo -e " ${GREEN}2.${PLAIN} 批量添加规则 (支持多个英文逗号分隔，不覆盖已有规则)"
+        echo -e " ${GREEN}3.${PLAIN} 按编号或关键字删除指定规则"
+        echo -e " ${GREEN}4.${PLAIN} 一键追加 Talkatone 常用域名与核心 IP 段模板 (9 条，去重)"
+        echo -e " ${GREEN}5.${PLAIN} 清空全部规则"
+        echo -e " ${GREEN}6.${PLAIN} 使用终端编辑器直接编辑规则文件 (nano / vi)"
+        echo -e " ${GREEN}0.${PLAIN} 返回上一级"
+        echo "============================================================="
+
+        local r_opt
+        read -rp "请选择 [0-6]: " r_opt </dev/tty
+        case "$r_opt" in
+            1)
+                echo ""
+                cyan "[当前静态 ISP 分流规则清单]"
+                awk '
+                    {
+                        line = $0
+                        sub(/#.*$/, "", line)
+                        gsub(/^[ \t\r]+|[ \t\r]+$/, "", line)
+                        if (line != "") {
+                            idx++
+                            printf "  %2d. %s\n", idx, line
+                        }
+                    }
+                    END {
+                        if (idx == 0) print "  (当前规则列表为空)"
+                    }
+                ' "$ISP_RULES_FILE"
+                pause
+                ;;
+            2)
+                local add_input
+                read -rp "请输入要添加的规则 (多个用英文逗号分隔，如 talkatone.com,69.46.75.0/24,geosite:openai): " add_input </dev/tty
+                if [[ -z "${add_input// /}" ]]; then
+                    yellow "未输入任何内容。"
+                    continue
+                fi
+                local -a items
+                IFS=',' read -ra items <<< "$add_input"
+                local raw_item norm_item added=0 skipped=0 invalid=0
+                for raw_item in "${items[@]}"; do
+                    norm_item=$(normalize_warp_rule_entry "$raw_item" 2>/dev/null || true)
+                    if [[ -z "$norm_item" ]]; then
+                        [[ -n "${raw_item// /}" ]] && invalid=$((invalid + 1))
+                        continue
+                    fi
+                    if awk -v target="$norm_item" '
+                        {
+                            sub(/#.*$/, "")
+                            gsub(/^[ \t\r]+|[ \t\r]+$/, "")
+                            if (tolower($0) == tolower(target)) found = 1
+                        }
+                        END { exit !found }
+                    ' "$ISP_RULES_FILE"; then
+                        skipped=$((skipped + 1))
+                    else
+                        echo "$norm_item" >> "$ISP_RULES_FILE"
+                        added=$((added + 1))
+                    fi
+                done
+                chmod 640 "$ISP_RULES_FILE" 2>/dev/null || true
+                fix_conf_permissions 2>/dev/null || true
+                green "添加完成: 新增 ${added} 条，重复跳过 ${skipped} 条，格式无效 ${invalid} 条。"
+                [[ $added -gt 0 ]] && reload_isp_split_if_active
+                ;;
+            3)
+                echo ""
+                awk '
+                    {
+                        line = $0
+                        sub(/#.*$/, "", line)
+                        gsub(/^[ \t\r]+|[ \t\r]+$/, "", line)
+                        if (line != "") {
+                            idx++
+                            printf "  %2d. %s\n", idx, line
+                        }
+                    }
+                    END {
+                        if (idx == 0) print "  (当前规则列表为空)"
+                    }
+                ' "$ISP_RULES_FILE"
+                echo ""
+                local del_input
+                read -rp "请输入要删除的规则编号或域名关键字 (多个用逗号分隔): " del_input </dev/tty
+                [[ -z "${del_input// /}" ]] && continue
+
+                local -a del_raw_arr
+                IFS=',' read -ra del_raw_arr <<< "$del_input"
+                local del_specs="" d_tok d_trim d_norm
+                for d_tok in "${del_raw_arr[@]}"; do
+                    d_trim="${d_tok// /}"
+                    d_trim="${d_trim//$'\t'/}"
+                    d_trim="${d_trim//$'\r'/}"
+                    [[ -z "$d_trim" ]] && continue
+                    if [[ "$d_trim" =~ ^[0-9]+$ ]]; then
+                        d_norm="$d_trim"
+                    else
+                        d_norm=$(normalize_warp_rule_entry "$d_trim" 2>/dev/null || printf '%s' "${d_trim,,}")
+                    fi
+                    if [[ -z "$del_specs" ]]; then
+                        del_specs="$d_norm"
+                    else
+                        del_specs="${del_specs},${d_norm}"
+                    fi
+                done
+                [[ -z "$del_specs" ]] && continue
+
+                local tmp_rules="/tmp/isp_rules_del.$$"
+                awk -v specs="$del_specs" '
+                    BEGIN {
+                        n = split(specs, arr, ",")
+                        for (i = 1; i <= n; i++) {
+                            gsub(/^[ \t\r]+|[ \t\r]+$/, "", arr[i])
+                            if (arr[i] != "") targets[tolower(arr[i])] = 1
+                        }
+                        idx = 0; removed = 0
+                    }
+                    {
+                        orig = $0
+                        clean = $0
+                        sub(/#.*$/, "", clean)
+                        gsub(/^[ \t\r]+|[ \t\r]+$/, "", clean)
+                        if (clean == "") {
+                            print orig
+                            next
+                        }
+                        idx++
+                        idx_str = idx ""
+                        if ((idx_str in targets) || (tolower(clean) in targets)) {
+                            removed++
+                            next
+                        }
+                        print orig
+                    }
+                    END {
+                        print removed > "/dev/stderr"
+                    }
+                ' "$ISP_RULES_FILE" > "$tmp_rules" 2>"${tmp_rules}.cnt"
+
+                local del_cnt=0
+                del_cnt=$(cat "${tmp_rules}.cnt" 2>/dev/null || echo 0)
+                rm -f "${tmp_rules}.cnt"
+                if [[ "$del_cnt" =~ ^[0-9]+$ && "$del_cnt" -gt 0 ]]; then
+                    mv -f "$tmp_rules" "$ISP_RULES_FILE"
+                    chmod 640 "$ISP_RULES_FILE" 2>/dev/null || true
+                    fix_conf_permissions 2>/dev/null || true
+                    green "已成功删除 ${del_cnt} 条分流规则！"
+                    reload_isp_split_if_active
+                else
+                    rm -f "$tmp_rules"
+                    yellow "未匹配到要删除的编号或规则。"
+                fi
+                ;;
+            4)
+                append_talkatone_preset_to_isp_rules
+                ;;
+            5)
+                local clr_confirm
+                read -rp "确认清空全部静态 ISP 分流规则吗？[y/N]: " clr_confirm </dev/tty
+                if [[ "${clr_confirm,,}" == "y" ]]; then
+                    cat > "$ISP_RULES_FILE" << 'EOF'
+# Hysteria 2 静态 ISP / 自定义落地代理智能分流规则 (每行一条)
+EOF
+                    chmod 640 "$ISP_RULES_FILE" 2>/dev/null || true
+                    fix_conf_permissions 2>/dev/null || true
+                    yellow "已清空所有静态 ISP 分流规则。"
+                    reload_isp_split_if_active
+                fi
+                ;;
+            6)
+                local editor=""
+                if command -v nano >/dev/null 2>&1; then
+                    editor="nano"
+                elif command -v vi >/dev/null 2>&1; then
+                    editor="vi"
+                else
+                    red "未检测到 nano 或 vi 编辑器！"
+                    continue
+                fi
+                "$editor" "$ISP_RULES_FILE" </dev/tty >/dev/tty
+                chmod 640 "$ISP_RULES_FILE" 2>/dev/null || true
+                fix_conf_permissions 2>/dev/null || true
+                green "已保存规则文件 (当前共 $(get_isp_rules_count) 条有效规则)。"
+                reload_isp_split_if_active
+                ;;
+            0) break ;;
+            *) red "无效选项，请输入 0-6！" ;;
+        esac
+    done
+}
+
+isp_clear_config() {
+    local confirm
+    read -rp "确认清除静态 ISP 代理参数并关闭静态 ISP 出口吗？(分流规则文件可选择保留) [y/N]: " confirm </dev/tty
+    [[ "${confirm,,}" != "y" ]] && { yellow "已取消。"; return 0; }
+
+    HY_ISP_MODE="off"
+    HY_ISP_PROTO="socks5"
+    HY_ISP_HOST=""
+    HY_ISP_PORT=""
+    HY_ISP_USER=""
+    HY_ISP_PASS=""
+    if load_meta 2>/dev/null; then
+        HY_ISP_MODE="off"
+        HY_ISP_PROTO="socks5"
+        HY_ISP_HOST=""
+        HY_ISP_PORT=""
+        HY_ISP_USER=""
+        HY_ISP_PASS=""
+        save_meta
+        rebuild_configs "$HY_PORT" "${HY_HOP_END:-}"
+        restart_and_verify
+    fi
+    green "已清除静态 ISP 代理参数并重载 Hysteria 2 配置。"
+}
+
+action_isp_menu() {
+    load_meta 2>/dev/null || true
+    while true; do
+        local user_desc="无认证"
+        [[ -n "${HY_ISP_USER:-}" ]] && user_desc="${HY_ISP_USER} / 密码: $([[ -n "${HY_ISP_PASS:-}" ]] && mask_secret "$HY_ISP_PASS" || echo "无")"
+        echo ""
+        cyan "============================================================="
+        cyan "     静态 ISP / 自定义代理落地管理 (服务端原生分流)"
+        cyan "============================================================="
+        echo -e " 当前状态   : $(get_isp_mode_text)"
+        if is_isp_configured; then
+            echo -e " 代理账号   : ${CYAN}${user_desc}${PLAIN}"
+        fi
+        echo -e " 规则文件   : ${YELLOW}${ISP_RULES_FILE}${PLAIN}"
+        echo -e " WARP 状态  : $(get_hy_warp_mode_text)"
+        echo "-------------------------------------------------------------"
+        echo -e " ${GREEN}1.${PLAIN} 配置 / 修改静态 ISP 代理 (推荐填 SOCKS5 协议支持 UDP)"
+        echo -e " ${GREEN}2.${PLAIN} 切换出口模式 (关闭 / 智能分流 / 全局走静态 ISP)"
+        echo -e " ${GREEN}3.${PLAIN} 管理静态 ISP 分流规则 (增删 / Talkatone 模板 / 编辑)"
+        echo -e " ${GREEN}4.${PLAIN} 实测当前静态 ISP 连通性与出口 IP 质量"
+        echo -e " ${RED}5.${PLAIN} 清除静态 ISP 配置"
+        echo -e " ${GREEN}0.${PLAIN} 返回上一级"
+        echo "============================================================="
+        local isp_opt
+        read -rp "请选择 [0-5]: " isp_opt </dev/tty
+        case "$isp_opt" in
+            1) isp_prompt_configure; pause ;;
+            2) isp_configure_outbound_mode; pause ;;
+            3) isp_manage_rules_menu ;;
+            4) test_isp_connectivity; pause ;;
+            5) isp_clear_config; pause ;;
+            0) break ;;
+            *) red "无效选项，请输入 0-5！" ;;
+        esac
+    done
+}
+
+action_outbound_menu() {
+    load_meta 2>/dev/null || true
+    while true; do
+        echo ""
+        cyan "============================================================="
+        cyan "       出口分流与落地管理中心 (服务端免客户端规则)"
+        cyan "============================================================="
+        echo -e " 静态 ISP : $(get_isp_mode_text)"
+        echo -e " WARP 出口: $(get_hy_warp_mode_text) ($(get_warp_status_text))"
+        echo -e " 优先级   : ${CYAN}静态 ISP 规则 > WARP 规则 > 默认直连${PLAIN}"
+        echo "-------------------------------------------------------------"
+        echo -e " ${GREEN}1.${PLAIN} 静态 ISP / 自定义代理落地管理 (推荐，支持 SOCKS5/HTTP)"
+        echo -e " ${GREEN}2.${PLAIN} WARP 管理与高质量出口优选中心 (换IP / 优选 / 独立脚本)"
+        echo -e " ${GREEN}0.${PLAIN} 返回主菜单"
+        echo "============================================================="
+        local out_opt
+        read -rp "请选择 [0-2]: " out_opt </dev/tty
+        case "$out_opt" in
+            1) action_isp_menu ;;
+            2) action_warp_menu ;;
+            0) break ;;
+            *) red "无效选项，请输入 0-2！" ;;
+        esac
+    done
 }
 
 reload_warp_split_if_active() {
@@ -4330,6 +5071,7 @@ show_menu() {
         echo -e " 内核同步 : $(get_auto_update_status_text)"
         echo -e " 脚本同步 : $(get_script_auto_update_status_text)"
         echo -e " WARP 出口: $(get_hy_warp_mode_text) ($(get_warp_status_text))"
+        echo -e " 静态 ISP : $(get_isp_mode_text)"
         echo "-------------------------------------------------------------"
         echo -e " ${GREEN}1.${PLAIN} 安装 / 重新部署 Hysteria 2"
         echo -e " ${GREEN}2.${PLAIN} 端口与原生跳跃管理 (单端口 / 范围互切，同步防火墙与链接)"
@@ -4341,7 +5083,7 @@ show_menu() {
         echo -e " ${GREEN}7.${PLAIN} 自动与官方保持同步更新设置 (每日 / 每周 / 日志 / 开关)"
         echo -e " ${GREEN}8.${PLAIN} 立即检查并升级本管理脚本 (ouy.cc.cd / GitHub 双源校验)"
         echo -e " ${GREEN}9.${PLAIN} 自动升级本管理脚本设置 (每日 / 每周 / 日志 / 开关)"
-        echo -e " ${GREEN}10.${PLAIN} WARP 管理与优选出口 (换IP / 优选节点 / 分流 / 独立脚本)"
+        echo -e " ${GREEN}10.${PLAIN} 出口分流与落地管理 (静态 ISP 落地 / WARP 管理 / 智能分流)"
         echo -e " ${RED}11.${PLAIN} 彻底卸载 Hysteria 2"
         echo -e " ${GREEN}0.${PLAIN} 退出脚本"
         echo "============================================================="
@@ -4357,7 +5099,7 @@ show_menu() {
             7) action_auto_sync_menu ;;
             8) action_self_update 0 0; pause ;;
             9) action_script_auto_sync_menu ;;
-            10) action_warp_menu ;;
+            10) action_outbound_menu ;;
             11) action_uninstall; pause ;;
             0) exit 0 ;;
             *) red "无效选项，请输入 0-11 之间的数字！"; sleep 1 ;;
@@ -4384,6 +5126,14 @@ case "${1:-}" in
         ;;
     --warp)
         action_warp_menu
+        exit 0
+        ;;
+    --isp)
+        action_isp_menu
+        exit 0
+        ;;
+    --outbound)
+        action_outbound_menu
         exit 0
         ;;
     --update|--upgrade|--self-update|update|upgrade)
