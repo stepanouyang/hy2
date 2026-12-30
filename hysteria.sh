@@ -3909,7 +3909,7 @@ warp_configure_hysteria_outbound() {
     esac
 }
 
-# 调用完整版 fscarmen/warp 原版菜单 (同 K 脚本截图菜单)
+# 调用完整版 fscarmen/warp 原版菜单 (独立脚本菜单)
 launch_fscarmen_warp_menu() {
     local warp_script="/root/warp_menu.sh"
     green "正在拉取完整版 WARP 管理脚本 (fscarmen/warp)..."
@@ -3957,7 +3957,7 @@ action_warp_menu() {
         echo -e " ${GREEN}6.${PLAIN} 自动优选高质量 WARP 出口 IP (循环刷取直到解锁/无验证码)"
         echo -e " ${GREEN}7.${PLAIN} 优选 WARP 入口 Endpoint (Cloudflare 边缘节点延迟测速并应用)"
         echo " -----------------------------------------------------------"
-        echo -e " ${GREEN}8.${PLAIN} 启动完整版 fscarmen/warp 原版菜单 (同 K 脚本 13 项功能)"
+        echo -e " ${GREEN}8.${PLAIN} 启动完整版 fscarmen/warp 原版菜单 (独立脚本完整菜单)"
         echo -e " ${RED}9.${PLAIN} 卸载内置轻量 WARP 本地代理"
         echo -e " ${GREEN}0.${PLAIN} 返回主菜单"
         echo "============================================================="
@@ -4064,7 +4064,7 @@ show_menu() {
         echo -e " ${GREEN}7.${PLAIN} 自动与官方保持同步更新设置 (每日 / 每周 / 日志 / 开关)"
         echo -e " ${GREEN}8.${PLAIN} 立即检查并升级本管理脚本 (ouy.cc.cd / GitHub 双源校验)"
         echo -e " ${GREEN}9.${PLAIN} 自动升级本管理脚本设置 (每日 / 每周 / 日志 / 开关)"
-        echo -e " ${GREEN}10.${PLAIN} WARP 管理与优选出口 (换IP / 优选节点 / 分流 / K脚本同款)"
+        echo -e " ${GREEN}10.${PLAIN} WARP 管理与优选出口 (换IP / 优选节点 / 分流 / 独立脚本)"
         echo -e " ${RED}11.${PLAIN} 彻底卸载 Hysteria 2"
         echo -e " ${GREEN}0.${PLAIN} 退出脚本"
         echo "============================================================="
