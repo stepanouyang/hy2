@@ -11,7 +11,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="3.4.0"
+SCRIPT_VERSION="3.4.1"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -1035,7 +1035,7 @@ load_meta() {
         HY_WARP_MODE="${HY_WARP_MODE:-off}"
         HY_WARP_SOCKS_ADDR="${HY_WARP_SOCKS_ADDR:-127.0.0.1:40000}"
         HY_WARP_SOCKS_PORT="${HY_WARP_SOCKS_PORT:-40000}"
-        HY_WARP_ENDPOINT="${HY_WARP_ENDPOINT:-162.159.192.1:2408}"
+        HY_WARP_ENDPOINT="${HY_WARP_ENDPOINT:-}"
         HY_WARP_CUSTOM_DOMAINS="${HY_WARP_CUSTOM_DOMAINS:-}"
         HY_ISP_MODE="${HY_ISP_MODE:-off}"
         HY_ISP_PROTO="${HY_ISP_PROTO:-socks5}"
@@ -1081,7 +1081,7 @@ HY_IPV6=$(printf '%q' "${HY_IPV6:-}")
 HY_WARP_MODE=$(printf '%q' "${HY_WARP_MODE:-off}")
 HY_WARP_SOCKS_ADDR=$(printf '%q' "${HY_WARP_SOCKS_ADDR:-127.0.0.1:40000}")
 HY_WARP_SOCKS_PORT=$(printf '%q' "${HY_WARP_SOCKS_PORT:-40000}")
-HY_WARP_ENDPOINT=$(printf '%q' "${HY_WARP_ENDPOINT:-162.159.192.1:2408}")
+HY_WARP_ENDPOINT=$(printf '%q' "${HY_WARP_ENDPOINT:-}")
 HY_WARP_CUSTOM_DOMAINS=$(printf '%q' "${HY_WARP_CUSTOM_DOMAINS:-}")
 HY_ISP_MODE=$(printf '%q' "${HY_ISP_MODE:-off}")
 HY_ISP_PROTO=$(printf '%q' "${HY_ISP_PROTO:-socks5}")
@@ -3240,6 +3240,10 @@ detect_active_warp_socks() {
     return 1
 }
 
+is_warp_local_installed() {
+    [[ -x "$WARP_BIN" || -f "$WARP_CONF" || -f "$WARP_SERVICE" ]]
+}
+
 get_warp_status_text() {
     local socks_addr=""
     socks_addr=$(detect_active_warp_socks 2>/dev/null || true)
@@ -3247,8 +3251,10 @@ get_warp_status_text() {
         echo -e "${GREEN}SOCKS5 运行中 (${socks_addr})${PLAIN}"
     elif ip link show warp >/dev/null 2>&1 || ip link show wgcf >/dev/null 2>&1; then
         echo -e "${GREEN}全局网卡已开启${PLAIN}"
-    else
+    elif is_warp_local_installed || command -v warp-cli >/dev/null 2>&1; then
         echo -e "${YELLOW}未启动${PLAIN}"
+    else
+        echo -e "${YELLOW}未安装${PLAIN}"
     fi
 }
 
@@ -4948,10 +4954,18 @@ warp_uninstall_local() {
     systemctl disable hysteria-warp.service >/dev/null 2>&1 || true
     rm -f "$WARP_SERVICE" "$WARP_BIN" "$WARP_CONF"
     systemctl daemon-reload
-    if [[ "$silent_mode" != "1" ]] && load_meta 2>/dev/null && [[ "${HY_WARP_MODE:-off}" != "off" ]]; then
+    HY_WARP_ENDPOINT=""
+    if [[ "$silent_mode" != "1" ]] && load_meta 2>/dev/null; then
+        local was_enabled=0
+        [[ "${HY_WARP_MODE:-off}" != "off" ]] && was_enabled=1
         HY_WARP_MODE="off"
-        rebuild_configs "$HY_PORT" "${HY_HOP_END:-}"
-        restart_and_verify
+        HY_WARP_ENDPOINT=""
+        save_meta 2>/dev/null || true
+        fix_conf_permissions 2>/dev/null || true
+        if [[ $was_enabled -eq 1 ]]; then
+            rebuild_configs "$HY_PORT" "${HY_HOP_END:-}"
+            restart_and_verify
+        fi
     fi
     [[ "$silent_mode" != "1" ]] && green "已关闭并清理内置轻量 WARP 服务，Hysteria 2 已自动切回直连。"
 }
@@ -4959,12 +4973,18 @@ warp_uninstall_local() {
 action_warp_menu() {
     load_meta 2>/dev/null || true
     while true; do
+        local ep_display="${YELLOW}未配置 (未安装)${PLAIN}"
+        if (is_warp_local_installed || [[ -f /etc/wireguard/warp.conf ]]) && [[ -n "${HY_WARP_ENDPOINT:-}" ]]; then
+            ep_display="${CYAN}${HY_WARP_ENDPOINT}${PLAIN}"
+        elif is_warp_local_installed || [[ -f /etc/wireguard/warp.conf ]]; then
+            ep_display="${CYAN}162.159.192.1:2408 (默认)${PLAIN}"
+        fi
         echo ""
         cyan "============================================================="
         cyan "       WARP 管理与高质量出口优选中心"
         cyan "============================================================="
         echo -e " WARP 引擎状态 : $(get_warp_status_text)"
-        echo -e " 入口 Endpoint : ${CYAN}${HY_WARP_ENDPOINT:-162.159.192.1:2408}${PLAIN}"
+        echo -e " 入口 Endpoint : ${ep_display}"
         echo -e " Hy2 出口策略  : $(get_hy_warp_mode_text)"
         echo "-------------------------------------------------------------"
         echo -e " ${GREEN}1.${PLAIN} 一键部署轻量 WARP 本地代理 (wireproxy SOCKS5，零路由侵入)"
@@ -4976,7 +4996,11 @@ action_warp_menu() {
         echo -e " ${GREEN}7.${PLAIN} 优选 WARP 入口 Endpoint (Cloudflare 边缘节点延迟测速并应用)"
         echo " -----------------------------------------------------------"
         echo -e " ${GREEN}8.${PLAIN} 启动完整版 fscarmen/warp 原版菜单 (独立脚本完整菜单)"
-        echo -e " ${RED}9.${PLAIN} 卸载内置轻量 WARP 本地代理"
+        if is_warp_local_installed; then
+            echo -e " ${RED}9.${PLAIN} 卸载内置轻量 WARP 本地代理"
+        else
+            echo -e " ${YELLOW}9.${PLAIN} 卸载内置轻量 WARP 本地代理 (当前未安装)"
+        fi
         echo -e " ${GREEN}0.${PLAIN} 返回主菜单"
         echo "============================================================="
         read -rp "请选择 [0-9]: " opt </dev/tty
