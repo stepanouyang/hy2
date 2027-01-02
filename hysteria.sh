@@ -12,7 +12,7 @@
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="4.0.0"
+SCRIPT_VERSION="4.0.1"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -5265,11 +5265,16 @@ extract_dgst_sha256() {
     local dgst_file="$1"
     [[ -s "$dgst_file" ]] || return 1
     awk '
-        BEGIN { IGNORECASE = 1 }
-        /SHA2?-?256/ {
-            if (match($0, /[0-9a-f]{64}/)) {
-                print tolower(substr($0, RSTART, RLENGTH))
-                exit
+        {
+            low = tolower($0)
+            if (low ~ /sha2?-?256/) {
+                val = low
+                sub(/^[^=]*=[ \t]*/, "", val)
+                gsub(/[ \t\r\n]+/, "", val)
+                if (length(val) == 64 && val ~ /^[0-9a-f]+$/) {
+                    print val
+                    exit
+                }
             }
         }
     ' "$dgst_file"
@@ -5570,21 +5575,27 @@ generate_xray_reality_keypair() {
     local out priv pub
     out=$("$XRAY_BIN" x25519 2>/dev/null) || return 1
     priv=$(awk '
-        BEGIN { IGNORECASE = 1 }
-        /^private[[:space:]]*key[[:space:]]*:/ {
-            sub(/^[^:]*:[[:space:]]*/, "")
-            gsub(/[[:space:]]+/, "")
-            print
-            exit
+        {
+            low = tolower($0)
+            if (low ~ /^private[ \t]*key[ \t]*:/) {
+                val = $0
+                sub(/^[^:]*:[ \t]*/, "", val)
+                gsub(/[ \t\r\n]+/, "", val)
+                print val
+                exit
+            }
         }
     ' <<< "$out")
     pub=$(awk '
-        BEGIN { IGNORECASE = 1 }
-        /^(public[[:space:]]*key|password([[:space:]]*\(publickey\))?)[[:space:]]*:/ {
-            sub(/^[^:]*:[[:space:]]*/, "")
-            gsub(/[[:space:]]+/, "")
-            print
-            exit
+        {
+            low = tolower($0)
+            if (low ~ /^(public[ \t]*key|password([ \t]*\(publickey\))?)[ \t]*:/) {
+                val = $0
+                sub(/^[^:]*:[ \t]*/, "", val)
+                gsub(/[ \t\r\n]+/, "", val)
+                print val
+                exit
+            }
         }
     ' <<< "$out")
     if [[ -z "$priv" || -z "$pub" ]]; then
