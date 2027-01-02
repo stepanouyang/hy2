@@ -1,17 +1,18 @@
 #!/bin/bash
 
 # ==========================================================
-# Hysteria 2 极速轻量稳定版部署与管理脚本
+# Hysteria 2 & VLESS-REALITY 极速轻量稳定版部署与管理脚本
 # (全系 Debian / Ubuntu / CentOS 7-9 / Rocky / Alma 兼容)
-# 官方核心: https://github.com/HyNetworks/hysteria
-# 脚本源码: https://github.com/stepanouyang/hy2
-# 自定义源: https://ouy.cc.cd
+# Hy2 官方核心 : https://github.com/HyNetworks/hysteria
+# Xray 官方核心: https://github.com/XTLS/Xray-core
+# 脚本源码     : https://github.com/stepanouyang/hy2
+# 自定义源     : https://ouy.cc.cd
 # ==========================================================
 
 export LANG=en_US.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="3.4.1"
+SCRIPT_VERSION="4.0.0"
 SCRIPT_REPO="stepanouyang/hy2"
 SCRIPT_BRANCH="main"
 SCRIPT_FILE="hysteria.sh"
@@ -38,6 +39,12 @@ ISP_RULES_FILE="${CONF_DIR}/isp_rules.list"
 WARP_SERVICE="/etc/systemd/system/hysteria-warp.service"
 WARP_SOCKS_PORT="40000"
 SYSCTL_FILE="/etc/sysctl.d/99-hysteria.conf"
+XRAY_BIN="/usr/local/bin/xray"
+XRAY_CONF_DIR="/etc/xray-reality"
+XRAY_CONF_FILE="${XRAY_CONF_DIR}/config.json"
+XRAY_META_FILE="${XRAY_CONF_DIR}/meta.env"
+XRAY_SERVICE_USER="xray"
+XRAY_SERVICE_FILE="/etc/systemd/system/xray-reality.service"
 
 RED="\033[31m"
 GREEN="\033[32m"
@@ -112,14 +119,16 @@ fix_selinux_contexts() {
     [[ "${mode,,}" == "disabled" || -z "$mode" ]] && return 0
 
     if command -v restorecon >/dev/null 2>&1; then
-        restorecon -RF "$BIN_PATH" "$WARP_BIN" "$CONF_DIR" "$SERVICE_FILE" "$WARP_SERVICE" \
+        restorecon -RF "$BIN_PATH" "$WARP_BIN" "$XRAY_BIN" "$CONF_DIR" "$XRAY_CONF_DIR" "$SERVICE_FILE" "$WARP_SERVICE" "$XRAY_SERVICE_FILE" \
             "$AUTO_UPDATE_SERVICE" "$AUTO_UPDATE_TIMER" \
             "$SCRIPT_UPDATE_SERVICE" "$SCRIPT_UPDATE_TIMER" >/dev/null 2>&1 || true
     elif command -v chcon >/dev/null 2>&1; then
         [[ -f "$BIN_PATH" ]] && chcon -t bin_t "$BIN_PATH" >/dev/null 2>&1 || true
         [[ -f "$WARP_BIN" ]] && chcon -t bin_t "$WARP_BIN" >/dev/null 2>&1 || true
+        [[ -f "$XRAY_BIN" ]] && chcon -t bin_t "$XRAY_BIN" >/dev/null 2>&1 || true
         [[ -f "$SERVICE_FILE" ]] && chcon -t systemd_unit_file_t "$SERVICE_FILE" >/dev/null 2>&1 || true
         [[ -f "$WARP_SERVICE" ]] && chcon -t systemd_unit_file_t "$WARP_SERVICE" >/dev/null 2>&1 || true
+        [[ -f "$XRAY_SERVICE_FILE" ]] && chcon -t systemd_unit_file_t "$XRAY_SERVICE_FILE" >/dev/null 2>&1 || true
         [[ -f "$AUTO_UPDATE_SERVICE" ]] && chcon -t systemd_unit_file_t "$AUTO_UPDATE_SERVICE" >/dev/null 2>&1 || true
         [[ -f "$AUTO_UPDATE_TIMER" ]] && chcon -t systemd_unit_file_t "$AUTO_UPDATE_TIMER" >/dev/null 2>&1 || true
         [[ -f "$SCRIPT_UPDATE_SERVICE" ]] && chcon -t systemd_unit_file_t "$SCRIPT_UPDATE_SERVICE" >/dev/null 2>&1 || true
@@ -228,6 +237,16 @@ yaml_escape() {
     local s="$1"
     s="${s//\\/\\\\}"
     s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\t'/\\t}"
     printf '%s' "$s"
 }
 
@@ -644,6 +663,74 @@ close_firewall_spec() {
     fi
 }
 
+close_tcp_firewall_port() {
+    local old_tcp_port="${1:-}"
+    is_valid_port "$old_tcp_port" || return 0
+    if command -v ufw >/dev/null 2>&1; then
+        local ufw_st
+        ufw_st=$(ufw status 2>/dev/null)
+        if grep -q "Status: active" <<< "$ufw_st"; then
+            ufw delete allow "${old_tcp_port}/tcp" >/dev/null 2>&1 || true
+        fi
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --permanent --remove-port="${old_tcp_port}/tcp" >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    else
+        local tool
+        for tool in iptables ip6tables; do
+            command -v "$tool" >/dev/null 2>&1 || continue
+            if "$tool" -L HY2_INPUT >/dev/null 2>&1; then
+                "$tool" -D HY2_INPUT -p tcp --dport "$old_tcp_port" -j ACCEPT 2>/dev/null || true
+            fi
+        done
+    fi
+}
+
+apply_tcp_firewall_port() {
+    local tcp_port="${1:-}"
+    local old_tcp_port="${2:-}"
+    is_valid_port "$tcp_port" || return 0
+    if [[ -n "$old_tcp_port" && "$old_tcp_port" != "$tcp_port" ]]; then
+        close_tcp_firewall_port "$old_tcp_port"
+    fi
+
+    local handled=0
+    if command -v ufw >/dev/null 2>&1; then
+        local ufw_st
+        ufw_st=$(ufw status 2>/dev/null)
+        if grep -q "Status: active" <<< "$ufw_st"; then
+            ufw allow "${tcp_port}/tcp" >/dev/null 2>&1 || true
+            handled=1
+        fi
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --permanent --add-port="${tcp_port}/tcp" >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+        handled=1
+    fi
+
+    if [[ $handled -eq 0 ]]; then
+        local tool need_save=0
+        for tool in iptables ip6tables; do
+            command -v "$tool" >/dev/null 2>&1 || continue
+            if iptables_has_input_restrictions "$tool" || "$tool" -L HY2_INPUT >/dev/null 2>&1; then
+                "$tool" -N HY2_INPUT 2>/dev/null || true
+                if ! "$tool" -C INPUT -j HY2_INPUT 2>/dev/null; then
+                    "$tool" -I INPUT 1 -j HY2_INPUT 2>/dev/null || true
+                fi
+                if ! "$tool" -C HY2_INPUT -p tcp --dport "$tcp_port" -j ACCEPT 2>/dev/null; then
+                    "$tool" -A HY2_INPUT -p tcp --dport "$tcp_port" -j ACCEPT 2>/dev/null || true
+                fi
+                need_save=1
+            fi
+        done
+        if [[ $need_save -eq 1 ]] && ! save_firewall; then
+            yellow "注意: 已通过 iptables 放行 TCP ${tcp_port}，但未检测到持久化组件；VPS 重启后规则可能丢失。"
+        elif [[ $need_save -eq 0 ]] && nftables_has_standalone_input_drop; then
+            yellow "注意: 检测到独立 nftables 入站丢弃策略，请确认已在 nftables 中放行 TCP ${tcp_port}。"
+        fi
+    fi
+}
+
 clean_all_firewall_rules() {
     local old_port="${1:-}"
     local old_hop_end="${2:-}"
@@ -741,6 +828,11 @@ apply_firewall_rules() {
 
     # 2. 仅当存在拦截策略或已有 HY2_INPUT 链时操作原生 iptables
     if [[ $handled_by_frontend -eq 0 ]]; then
+        local keep_xr_tcp=""
+        if [[ -x "$XRAY_BIN" && -f "$XRAY_META_FILE" ]]; then
+            keep_xr_tcp=$(awk -F= '/^XR_PORT=/{gsub(/['\''"]/, "", $2); print $2; exit}' "$XRAY_META_FILE" 2>/dev/null || true)
+            is_valid_port "$keep_xr_tcp" || keep_xr_tcp=""
+        fi
         local tool need_save=0
         for tool in iptables ip6tables; do
             command -v "$tool" >/dev/null 2>&1 || continue
@@ -754,6 +846,9 @@ apply_firewall_rules() {
                 if [[ $need_acme_tcp -eq 1 ]]; then
                     "$tool" -A HY2_INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
                     "$tool" -A HY2_INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || true
+                fi
+                if [[ -n "$keep_xr_tcp" && ( $need_acme_tcp -eq 0 || ( "$keep_xr_tcp" != "80" && "$keep_xr_tcp" != "443" ) ) ]]; then
+                    "$tool" -A HY2_INPUT -p tcp --dport "$keep_xr_tcp" -j ACCEPT 2>/dev/null || true
                 fi
                 need_save=1
             fi
@@ -1417,103 +1512,19 @@ rebuild_configs() {
         echo "  listen: 127.0.0.1:1080"
     } > "${CLIENT_DIR}/hy-client.yaml"
 
-    # 2.2 完整 Clash Meta / Mihomo 配置
-    local proxy_names=()
-    {
-        echo "mixed-port: 7890"
-        echo "allow-lan: false"
-        echo "mode: rule"
-        echo "log-level: info"
-        echo "ipv6: true"
-        echo "dns:"
-        echo "  enable: true"
-        echo "  enhanced-mode: fake-ip"
-        echo "  nameserver:"
-        echo "    - 8.8.8.8"
-        echo "    - 1.1.1.1"
-        echo "proxies:"
+    # 2.2 更新 Hysteria 2 分享链接并合并生成 Clash Meta / Mihomo 配置
+    if [[ "$HY_CERT_MODE" != "selfsigned" ]]; then
+        echo "hysteria2://${enc_pwd}@${HY_DOMAIN}:${HY_PORT}/?sni=${enc_domain}${mport_query}${insecure_query}${pin_query}${obfs_query}#Hy2-Domain" > "${CLIENT_DIR}/url_domain.txt"
+    fi
+    if [[ -n "$IPV4" ]]; then
+        echo "hysteria2://${enc_pwd}@${IPV4}:${HY_PORT}/?sni=${enc_domain}${mport_query}${insecure_query}${pin_query}${obfs_query}#Hy2-IPv4" > "${CLIENT_DIR}/url_v4.txt"
+    fi
+    if [[ -n "$IPV6" ]]; then
+        echo "hysteria2://${enc_pwd}@[${IPV6}]:${HY_PORT}/?sni=${enc_domain}${mport_query}${insecure_query}${pin_query}${obfs_query}#Hy2-IPv6" > "${CLIENT_DIR}/url_v6.txt"
+    fi
 
-        if [[ "$HY_CERT_MODE" != "selfsigned" ]]; then
-            proxy_names+=("Hy2-Domain")
-            echo "  - name: Hy2-Domain"
-            echo "    type: hysteria2"
-            echo "    server: \"${HY_DOMAIN}\""
-            echo "    port: ${HY_PORT}"
-            if [[ $hop_active -eq 1 ]]; then
-                echo "    ports: \"${HY_PORT}-${HY_HOP_END}\""
-                echo "    hop-interval: 30"
-            fi
-            echo "    password: \"${esc_pwd}\""
-            if [[ "$HY_OBFS_ENABLE" == "1" && -n "$HY_OBFS_PWD" ]]; then
-                echo "    obfs: salamander"
-                echo "    obfs-password: \"${esc_obfs}\""
-            fi
-            echo "    sni: \"${esc_domain}\""
-            echo "    skip-cert-verify: ${insecure_bool}"
-            echo "hysteria2://${enc_pwd}@${HY_DOMAIN}:${HY_PORT}/?sni=${enc_domain}${mport_query}${insecure_query}${pin_query}${obfs_query}#Hy2-Domain" > "${CLIENT_DIR}/url_domain.txt"
-        fi
-
-        if [[ -n "$IPV4" ]]; then
-            proxy_names+=("Hy2-IPv4")
-            echo "  - name: Hy2-IPv4"
-            echo "    type: hysteria2"
-            echo "    server: \"${IPV4}\""
-            echo "    port: ${HY_PORT}"
-            if [[ $hop_active -eq 1 ]]; then
-                echo "    ports: \"${HY_PORT}-${HY_HOP_END}\""
-                echo "    hop-interval: 30"
-            fi
-            echo "    password: \"${esc_pwd}\""
-            if [[ "$HY_OBFS_ENABLE" == "1" && -n "$HY_OBFS_PWD" ]]; then
-                echo "    obfs: salamander"
-                echo "    obfs-password: \"${esc_obfs}\""
-            fi
-            echo "    sni: \"${esc_domain}\""
-            echo "    skip-cert-verify: ${insecure_bool}"
-            if [[ "$HY_CERT_MODE" == "selfsigned" && -n "${HY_PIN_SHA256:-}" ]]; then
-                echo "    fingerprint: \"${HY_PIN_SHA256}\""
-            fi
-            echo "hysteria2://${enc_pwd}@${IPV4}:${HY_PORT}/?sni=${enc_domain}${mport_query}${insecure_query}${pin_query}${obfs_query}#Hy2-IPv4" > "${CLIENT_DIR}/url_v4.txt"
-        fi
-
-        if [[ -n "$IPV6" ]]; then
-            proxy_names+=("Hy2-IPv6")
-            echo "  - name: Hy2-IPv6"
-            echo "    type: hysteria2"
-            echo "    server: \"${IPV6}\""
-            echo "    port: ${HY_PORT}"
-            if [[ $hop_active -eq 1 ]]; then
-                echo "    ports: \"${HY_PORT}-${HY_HOP_END}\""
-                echo "    hop-interval: 30"
-            fi
-            echo "    password: \"${esc_pwd}\""
-            if [[ "$HY_OBFS_ENABLE" == "1" && -n "$HY_OBFS_PWD" ]]; then
-                echo "    obfs: salamander"
-                echo "    obfs-password: \"${esc_obfs}\""
-            fi
-            echo "    sni: \"${esc_domain}\""
-            echo "    skip-cert-verify: ${insecure_bool}"
-            if [[ "$HY_CERT_MODE" == "selfsigned" && -n "${HY_PIN_SHA256:-}" ]]; then
-                echo "    fingerprint: \"${HY_PIN_SHA256}\""
-            fi
-            echo "hysteria2://${enc_pwd}@[${IPV6}]:${HY_PORT}/?sni=${enc_domain}${mport_query}${insecure_query}${pin_query}${obfs_query}#Hy2-IPv6" > "${CLIENT_DIR}/url_v6.txt"
-        fi
-
-        echo ""
-        echo "proxy-groups:"
-        echo "  - name: PROXY"
-        echo "    type: select"
-        echo "    proxies:"
-        local name
-        for name in "${proxy_names[@]}"; do
-            echo "      - ${name}"
-        done
-        echo "      - DIRECT"
-        echo ""
-        echo "rules:"
-        echo "  - GEOIP,CN,DIRECT"
-        echo "  - MATCH,PROXY"
-    } > "${CLIENT_DIR}/clash-meta.yaml"
+    rebuild_clash_meta_yaml
+    sync_xray_if_following_outbound
 }
 
 restart_and_verify() {
@@ -2395,6 +2406,20 @@ action_health_check() {
     echo -e " 8. 本机防火墙 : ${CYAN}${fw_info}${PLAIN}"
     echo -e " 9. WARP 出口  : $(get_hy_warp_mode_text) | 引擎: $(get_warp_status_text)"
     echo -e "10. 静态 ISP   : $(get_isp_mode_text)"
+    echo -e "11. Reality节点: $(get_xray_summary_text)"
+    if [[ -x "$XRAY_BIN" ]] && load_xray_meta 2>/dev/null; then
+        local xr_pid="" xr_rss="N/A" xr_cpu="N/A"
+        if systemctl is-active --quiet xray-reality.service 2>/dev/null; then
+            xr_pid=$(systemctl show -p MainPID xray-reality.service 2>/dev/null | cut -d= -f2)
+            if [[ -n "$xr_pid" && "$xr_pid" != "0" ]]; then
+                read -r _ xr_cpu xr_rss <<< "$(ps -p "$xr_pid" -o user=,%cpu=,rss= 2>/dev/null)"
+                [[ "$xr_rss" =~ ^[0-9]+$ ]] && xr_rss=$(awk -v kb="$xr_rss" 'BEGIN {printf "%.1f MB", kb/1024}')
+            fi
+        fi
+        local xr_tcp_st="${RED}未监听${PLAIN}"
+        is_tcp_port_in_use "${XR_PORT:-}" && xr_tcp_st="${GREEN}监听 TCP ${XR_PORT}${PLAIN}"
+        echo -e "    Reality详情: ${xr_tcp_st} | 内存 ${CYAN}${xr_rss}${PLAIN} / CPU ${CYAN}${xr_cpu}%${PLAIN} | 屏蔽BT=$([[ "${XR_BAN_BT:-1}" == "1" ]] && echo "开" || echo "关") | 联动出口=$([[ "${XR_FOLLOW_OUTBOUND:-1}" == "1" ]] && echo "跟随Hy2" || echo "独立直连")"
+    fi
     echo "================================================================================"
 }
 
@@ -2825,9 +2850,33 @@ action_show_conf() {
     echo "================================================================================"
 }
 
-# -------------------- 官方内核同步更新与自动回滚 --------------------
+# -------------------- 官方内核同步更新与自动回滚 (Hy2 + Xray 双核统一同步) --------------------
 
 core_check_and_upgrade() {
+    local silent="${1:-0}"
+    local has_hy2=0 has_xray=0 overall_rc=0
+    [[ -x "$BIN_PATH" ]] && has_hy2=1
+    [[ -x "$XRAY_BIN" ]] && has_xray=1
+
+    if [[ $has_hy2 -eq 0 && $has_xray -eq 0 ]]; then
+        red "尚未安装 Hysteria 2 或 Xray (VLESS-REALITY)，请先安装！"
+        return 1
+    fi
+
+    if [[ $has_hy2 -eq 1 ]]; then
+        cyan ">>> 检查 Hysteria 2 官方内核..."
+        hy2_core_check_and_upgrade "$silent" || overall_rc=1
+    fi
+
+    if [[ $has_xray -eq 1 ]]; then
+        echo ""
+        cyan ">>> 检查 Xray (VLESS-REALITY) 官方内核..."
+        xray_core_check_and_upgrade "$silent" || overall_rc=1
+    fi
+    return $overall_rc
+}
+
+hy2_core_check_and_upgrade() {
     local silent="${1:-0}"
     if [[ ! -x "$BIN_PATH" ]]; then
         red "尚未安装 Hysteria 2，请先安装！"
@@ -5020,19 +5069,1530 @@ action_warp_menu() {
     done
 }
 
-# -------------------- 彻底卸载 --------------------
+# -------------------- VLESS-REALITY (官方 Xray-core) 管理模块 --------------------
 
-action_uninstall() {
-    echo ""
-    red "警告: 即将彻底删除 Hysteria 2 内核、配置文件、定时任务、防火墙规则及管理脚本！"
-    local confirm
-    read -rp "确认彻底卸载吗？请输入 yes (或 y) 确认: " confirm </dev/tty
-    confirm="${confirm// /}"
-    if [[ "${confirm,,}" != "yes" && "${confirm,,}" != "y" ]]; then
-        yellow "已取消卸载。"
+REALITY_SNI_PRESETS=(
+    "addons.mozilla.org"
+    "www.amazon.com"
+    "www.nvidia.com"
+    "www.samsung.com"
+    "www.ebay.com"
+    "dl.google.com"
+)
+
+REALITY_FP_LIST=(
+    "chrome"
+    "firefox"
+    "safari"
+    "ios"
+    "android"
+    "edge"
+    "randomized"
+)
+
+ensure_xray_service_user() {
+    if ! id -u "$XRAY_SERVICE_USER" >/dev/null 2>&1; then
+        local nologin_shell="/usr/sbin/nologin"
+        [[ -x "$nologin_shell" ]] || nologin_shell="/sbin/nologin"
+        [[ -x "$nologin_shell" ]] || nologin_shell="/bin/false"
+        if command -v useradd >/dev/null 2>&1; then
+            useradd -r -s "$nologin_shell" -M -d "$XRAY_CONF_DIR" "$XRAY_SERVICE_USER" 2>/dev/null || true
+        elif command -v adduser >/dev/null 2>&1; then
+            adduser -S -D -H -s "$nologin_shell" "$XRAY_SERVICE_USER" 2>/dev/null || true
+        fi
+    fi
+}
+
+fix_xray_conf_permissions() {
+    mkdir -p "$XRAY_CONF_DIR"
+    if id -u "$XRAY_SERVICE_USER" >/dev/null 2>&1; then
+        chown -R "${XRAY_SERVICE_USER}:${XRAY_SERVICE_USER}" "$XRAY_CONF_DIR" 2>/dev/null || true
+    fi
+    chmod 750 "$XRAY_CONF_DIR" 2>/dev/null || true
+    [[ -f "$XRAY_CONF_FILE" ]] && chmod 640 "$XRAY_CONF_FILE" 2>/dev/null || true
+    [[ -f "${XRAY_CONF_DIR}/geoip.dat" ]] && chmod 644 "${XRAY_CONF_DIR}/geoip.dat" 2>/dev/null || true
+    [[ -f "${XRAY_CONF_DIR}/geosite.dat" ]] && chmod 644 "${XRAY_CONF_DIR}/geosite.dat" 2>/dev/null || true
+    if [[ -f "$XRAY_META_FILE" ]]; then
+        chown root:root "$XRAY_META_FILE" 2>/dev/null || true
+        chmod 600 "$XRAY_META_FILE" 2>/dev/null || true
+    fi
+    fix_selinux_contexts
+}
+
+is_tcp_port_listening() {
+    local p="$1"
+    is_valid_port "$p" || return 1
+    is_tcp_port_in_use "$p"
+}
+
+pick_random_free_tcp_port() {
+    local ignore_port="${1:-}"
+    local min_p="${2:-10000}"
+    local max_p="${3:-55000}"
+    local attempt p
+    for (( attempt = 0; attempt < 30; attempt++ )); do
+        p=$(shuf -i "${min_p}-${max_p}" -n 1)
+        [[ "$p" == "$ignore_port" ]] && continue
+        if ! is_tcp_port_in_use "$p"; then
+            echo "$p"
+            return 0
+        fi
+    done
+    shuf -i "${min_p}-${max_p}" -n 1
+}
+
+get_local_xray_version() {
+    if [[ -x "$XRAY_BIN" ]]; then
+        local out v=""
+        out=$("$XRAY_BIN" version 2>/dev/null | head -n 1)
+        v=$(grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' <<< "$out" | head -n 1)
+        [[ -n "$v" ]] && echo "v${v}"
+    fi
+}
+
+get_latest_xray_version() {
+    local eff_url tag=""
+    eff_url=$(curl -fsSLI --connect-timeout 6 -m 10 -o /dev/null -w '%{url_effective}' "https://github.com/XTLS/Xray-core/releases/latest" 2>/dev/null || true)
+    if [[ "$eff_url" == *"/releases/tag/"* ]]; then
+        tag="${eff_url##*/releases/tag/}"
+        tag="${tag%%\?*}"
+        tag="${tag%%#*}"
+    fi
+    if [[ -z "$tag" ]]; then
+        local json line
+        json=$(curl -fsSL --connect-timeout 6 -m 12 "https://api.github.com/repos/XTLS/Xray-core/releases/latest" 2>/dev/null || true)
+        line=$(grep -m1 '"tag_name"' <<< "$json" || true)
+        tag=$(sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/' <<< "$line")
+    fi
+    if [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+        [[ "$tag" == v* ]] && echo "$tag" || echo "v${tag}"
+    fi
+}
+
+get_xray_service_status_text() {
+    if [[ ! -x "$XRAY_BIN" ]]; then
+        echo -e "${YELLOW}未安装${PLAIN}"
+    elif systemctl is-active --quiet xray-reality.service 2>/dev/null; then
+        echo -e "${GREEN}运行中${PLAIN}"
+    else
+        echo -e "${RED}已停止${PLAIN}"
+    fi
+}
+
+get_xray_summary_text() {
+    if [[ ! -x "$XRAY_BIN" ]]; then
+        echo -e "${YELLOW}未安装${PLAIN}"
+        return 0
+    fi
+    local xr_ver xr_port="?"
+    xr_ver=$(get_local_xray_version)
+    [[ -z "$xr_ver" ]] && xr_ver="未知"
+    if [[ -f "$XRAY_META_FILE" ]]; then
+        xr_port=$(awk -F= '/^XR_PORT=/{gsub(/['\''"]/, "", $2); print $2; exit}' "$XRAY_META_FILE" 2>/dev/null || echo "?")
+    fi
+    if systemctl is-active --quiet xray-reality.service 2>/dev/null; then
+        echo -e "${GREEN}运行中${PLAIN} (TCP ${CYAN}${xr_port}${PLAIN} / Xray ${YELLOW}${xr_ver}${PLAIN})"
+    else
+        echo -e "${RED}已停止${PLAIN} (TCP ${CYAN}${xr_port}${PLAIN} / Xray ${YELLOW}${xr_ver}${PLAIN})"
+    fi
+}
+
+load_xray_meta() {
+    if [[ -f "$XRAY_META_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$XRAY_META_FILE"
+        XR_PORT="${XR_PORT:-}"
+        XR_UUID="${XR_UUID:-}"
+        XR_PRIV_KEY="${XR_PRIV_KEY:-}"
+        XR_PUB_KEY="${XR_PUB_KEY:-}"
+        XR_SID="${XR_SID:-}"
+        XR_SNI="${XR_SNI:-addons.mozilla.org}"
+        XR_FP="${XR_FP:-chrome}"
+        XR_BAN_BT="${XR_BAN_BT:-1}"
+        XR_BAN_AD="${XR_BAN_AD:-0}"
+        XR_BAN_CN="${XR_BAN_CN:-0}"
+        XR_IP_STRATEGY="${XR_IP_STRATEGY:-AsIs}"
+        XR_DNS_MODE="${XR_DNS_MODE:-system}"
+        XR_FOLLOW_OUTBOUND="${XR_FOLLOW_OUTBOUND:-1}"
+        return 0
+    fi
+    return 1
+}
+
+save_xray_meta() {
+    mkdir -p "$XRAY_CONF_DIR"
+    cat > "$XRAY_META_FILE" << EOF
+XR_PORT=$(printf '%q' "${XR_PORT:-}")
+XR_UUID=$(printf '%q' "${XR_UUID:-}")
+XR_PRIV_KEY=$(printf '%q' "${XR_PRIV_KEY:-}")
+XR_PUB_KEY=$(printf '%q' "${XR_PUB_KEY:-}")
+XR_SID=$(printf '%q' "${XR_SID:-}")
+XR_SNI=$(printf '%q' "${XR_SNI:-addons.mozilla.org}")
+XR_FP=$(printf '%q' "${XR_FP:-chrome}")
+XR_BAN_BT=$(printf '%q' "${XR_BAN_BT:-1}")
+XR_BAN_AD=$(printf '%q' "${XR_BAN_AD:-0}")
+XR_BAN_CN=$(printf '%q' "${XR_BAN_CN:-0}")
+XR_IP_STRATEGY=$(printf '%q' "${XR_IP_STRATEGY:-AsIs}")
+XR_DNS_MODE=$(printf '%q' "${XR_DNS_MODE:-system}")
+XR_FOLLOW_OUTBOUND=$(printf '%q' "${XR_FOLLOW_OUTBOUND:-1}")
+EOF
+    chown root:root "$XRAY_META_FILE" 2>/dev/null || true
+    chmod 600 "$XRAY_META_FILE" 2>/dev/null || true
+}
+
+extract_xray_zip() {
+    local zip_file="$1"
+    local dst_dir="$2"
+    mkdir -p "$dst_dir"
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -qo "$zip_file" -d "$dst_dir"
+        return $?
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$zip_file" "$dst_dir" << 'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    zf.extractall(sys.argv[2])
+PY
+        return $?
+    else
+        yellow "正在按需安装 unzip 以解压官方 Xray-core..."
+        pkg_install unzip
+        command -v unzip >/dev/null 2>&1 && unzip -qo "$zip_file" -d "$dst_dir"
+    fi
+}
+
+extract_dgst_sha256() {
+    local dgst_file="$1"
+    [[ -s "$dgst_file" ]] || return 1
+    awk '
+        BEGIN { IGNORECASE = 1 }
+        /SHA2?-?256/ {
+            if (match($0, /[0-9a-f]{64}/)) {
+                print tolower(substr($0, RSTART, RLENGTH))
+                exit
+            }
+        }
+    ' "$dgst_file"
+}
+
+write_xray_systemd_service() {
+    ensure_xray_service_user
+    mkdir -p "$XRAY_CONF_DIR"
+
+    local sd_ver="" legacy_sd=0
+    sd_ver=$(get_systemd_version)
+    if [[ "$sd_ver" =~ ^[0-9]+$ ]] && (( sd_ver < 229 )); then
+        legacy_sd=1
+    fi
+
+    local run_user_lines="" cap_lines="" nnp_line="NoNewPrivileges=true"
+    if [[ $legacy_sd -eq 1 ]]; then
+        if [[ -n "${XR_PORT:-}" ]] && is_valid_port "$XR_PORT" && (( XR_PORT < 1024 )); then
+            run_user_lines=""
+            cap_lines=""
+            nnp_line=""
+        elif id -u "$XRAY_SERVICE_USER" >/dev/null 2>&1; then
+            run_user_lines="User=${XRAY_SERVICE_USER}
+Group=${XRAY_SERVICE_USER}"
+        fi
+    else
+        if id -u "$XRAY_SERVICE_USER" >/dev/null 2>&1; then
+            run_user_lines="User=${XRAY_SERVICE_USER}
+Group=${XRAY_SERVICE_USER}"
+        fi
+        cap_lines="CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE"
+    fi
+
+    {
+        echo "[Unit]"
+        echo "Description=Xray VLESS-REALITY Service"
+        echo "Documentation=https://xtls.github.io/"
+        echo "After=network-online.target nss-lookup.target"
+        echo "Wants=network-online.target"
+        echo ""
+        echo "[Service]"
+        echo "Type=simple"
+        [[ -n "$run_user_lines" ]] && echo "$run_user_lines"
+        echo "Environment=XRAY_LOCATION_ASSET=${XRAY_CONF_DIR}"
+        echo "ExecStart=${XRAY_BIN} run -c ${XRAY_CONF_FILE}"
+        echo "WorkingDirectory=${XRAY_CONF_DIR}"
+        [[ -n "$cap_lines" ]] && echo "$cap_lines"
+        [[ -n "$nnp_line" ]] && echo "$nnp_line"
+        echo "LimitNOFILE=1048576"
+        echo "Restart=on-failure"
+        echo "RestartPreventExitStatus=23"
+        echo "RestartSec=3s"
+        echo ""
+        echo "[Install]"
+        echo "WantedBy=multi-user.target"
+    } > "$XRAY_SERVICE_FILE"
+
+    fix_xray_conf_permissions
+    systemctl daemon-reload
+}
+
+install_or_upgrade_xray_core() {
+    local strict_sha="${1:-0}"
+    local target_ver="${2:-}"
+    local arch zip_name=""
+    arch=$(uname -m)
+    case "$arch" in
+        x86_64|amd64)  zip_name="Xray-linux-64.zip" ;;
+        aarch64|arm64) zip_name="Xray-linux-arm64-v8a.zip" ;;
+        armv7l)        zip_name="Xray-linux-arm32-v7a.zip" ;;
+        s390x)         zip_name="Xray-linux-s390x.zip" ;;
+        *)
+            red "错误: 官方 Xray-core 暂未提供针对架构 (${arch}) 的预编译核心！"
+            return 1
+            ;;
+    esac
+
+    if [[ -z "$target_ver" ]]; then
+        target_ver=$(get_latest_xray_version)
+    fi
+    if [[ -z "$target_ver" ]]; then
+        red "无法获取官方 XTLS/Xray-core 最新版本信息！"
+        return 1
+    fi
+
+    local base_url="https://github.com/XTLS/Xray-core/releases/download/${target_ver}"
+    local tmp_dir="/tmp/xray_dl.$$"
+    local tmp_zip="${tmp_dir}/${zip_name}"
+    local tmp_dgst="${tmp_dir}/${zip_name}.dgst"
+    rm -rf "$tmp_dir"
+    mkdir -p "$tmp_dir"
+
+    green "正在下载官方 Xray-core ${target_ver} (${zip_name}):"
+    if ! curl -fL# --connect-timeout 8 -m 120 -o "$tmp_zip" "${base_url}/${zip_name}"; then
+        rm -rf "$tmp_dir"
+        red "Xray-core 下载失败，请检查 VPS 与 GitHub 的连通性！"
+        return 1
+    fi
+
+    local sha_note="已跳过"
+    if curl -fsSL --connect-timeout 6 -m 15 -o "$tmp_dgst" "${base_url}/${zip_name}.dgst" 2>/dev/null && [[ -s "$tmp_dgst" ]]; then
+        local expected actual
+        expected=$(extract_dgst_sha256 "$tmp_dgst")
+        if [[ -n "$expected" ]] && command -v sha256sum >/dev/null 2>&1; then
+            actual=$(sha256sum "$tmp_zip" | awk '{print tolower($1)}')
+            if [[ "$actual" != "$expected" ]]; then
+                rm -rf "$tmp_dir"
+                red "SHA-256 校验失败，疑似文件损坏或被篡改，已中止安装！"
+                return 1
+            fi
+            sha_note="SHA-256 校验通过"
+        elif [[ "$strict_sha" == "1" ]]; then
+            rm -rf "$tmp_dir"
+            red "自动同步中止: 无法解析 .dgst 中的 SHA-256 指纹！"
+            return 1
+        fi
+    elif [[ "$strict_sha" == "1" ]]; then
+        rm -rf "$tmp_dir"
+        red "自动同步中止: 无法下载官方 .dgst 校验文件，为保障安全已放弃无人值守覆盖。"
+        return 1
+    fi
+
+    local ext_dir="${tmp_dir}/ext"
+    if ! extract_xray_zip "$tmp_zip" "$ext_dir" || [[ ! -f "${ext_dir}/xray" ]]; then
+        rm -rf "$tmp_dir"
+        red "解压 Xray-core 失败！"
+        return 1
+    fi
+
+    chmod 755 "${ext_dir}/xray"
+    if ! "${ext_dir}/xray" version >/dev/null 2>&1; then
+        rm -rf "$tmp_dir"
+        red "新下载的 Xray 二进制无法正常执行！"
+        return 1
+    fi
+
+    mkdir -p "$XRAY_CONF_DIR"
+    mv -f "${ext_dir}/xray" "$XRAY_BIN"
+    chmod 755 "$XRAY_BIN"
+    if [[ ! -s "${XRAY_CONF_DIR}/geoip.dat" && -s "${ext_dir}/geoip.dat" ]]; then
+        cp -f "${ext_dir}/geoip.dat" "${XRAY_CONF_DIR}/geoip.dat"
+    fi
+    if [[ ! -s "${XRAY_CONF_DIR}/geosite.dat" && -s "${ext_dir}/geosite.dat" ]]; then
+        cp -f "${ext_dir}/geosite.dat" "${XRAY_CONF_DIR}/geosite.dat"
+    fi
+    rm -rf "$tmp_dir"
+
+    write_xray_systemd_service
+    local ver_now
+    ver_now=$(get_local_xray_version)
+    green "Xray 官方核心就绪！版本: ${ver_now:-$target_ver} (${zip_name} / ${sha_note})"
+    return 0
+}
+
+xray_update_geo_dat() {
+    mkdir -p "$XRAY_CONF_DIR"
+    local tmp_dir="/tmp/xray_geo.$$"
+    rm -rf "$tmp_dir"
+    mkdir -p "$tmp_dir"
+
+    local base_url="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download"
+    local ok=1 f
+    for f in geoip.dat geosite.dat; do
+        green "正在下载最新 ${f} ..."
+        if ! curl -fL# --connect-timeout 8 -m 120 -o "${tmp_dir}/${f}" "${base_url}/${f}" || [[ ! -s "${tmp_dir}/${f}" ]]; then
+            red "下载 ${f} 失败！"
+            ok=0
+            break
+        fi
+    done
+
+    if [[ $ok -ne 1 ]]; then
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    mv -f "${tmp_dir}/geoip.dat" "${XRAY_CONF_DIR}/geoip.dat"
+    mv -f "${tmp_dir}/geosite.dat" "${XRAY_CONF_DIR}/geosite.dat"
+    rm -rf "$tmp_dir"
+    fix_xray_conf_permissions
+
+    if systemctl is-active --quiet xray-reality.service 2>/dev/null; then
+        systemctl restart xray-reality.service >/dev/null 2>&1 || true
+        sleep 1
+    fi
+    green "Xray GeoIP / GeoSite 规则数据库更新完成！"
+    return 0
+}
+
+xray_restart_and_verify() {
+    if [[ ! -x "$XRAY_BIN" || ! -f "$XRAY_CONF_FILE" ]]; then
+        red "尚未安装或配置 VLESS-REALITY！"
+        return 1
+    fi
+    if ! XRAY_LOCATION_ASSET="$XRAY_CONF_DIR" "$XRAY_BIN" run -test -c "$XRAY_CONF_FILE" >/dev/null 2>&1; then
+        red "Xray 配置预校验失败，详细信息如下："
+        XRAY_LOCATION_ASSET="$XRAY_CONF_DIR" "$XRAY_BIN" run -test -c "$XRAY_CONF_FILE" 2>&1 | tail -n 20 || true
+        return 1
+    fi
+
+    systemctl enable xray-reality.service >/dev/null 2>&1 || true
+    systemctl restart xray-reality.service >/dev/null 2>&1 || true
+    sleep 1
+
+    if ! systemctl is-active --quiet xray-reality.service 2>/dev/null; then
+        sleep 1
+    fi
+    if ! systemctl is-active --quiet xray-reality.service 2>/dev/null; then
+        red "xray-reality 服务启动失败！最近 20 行日志如下："
+        journalctl -u xray-reality.service -n 20 --no-pager
+        return 1
+    fi
+
+    load_xray_meta 2>/dev/null || true
+    if [[ -n "${XR_PORT:-}" ]] && is_tcp_port_listening "$XR_PORT"; then
+        green "VLESS-REALITY 服务运行正常，已实测监听 TCP ${XR_PORT}！"
+    else
+        yellow "xray-reality 进程已启动，请通过服务控制/体检复核 TCP ${XR_PORT:-?} 监听状态。"
+    fi
+    return 0
+}
+
+xray_core_check_and_upgrade() {
+    local silent="${1:-0}"
+    if [[ ! -x "$XRAY_BIN" ]]; then
+        red "尚未安装 Xray (VLESS-REALITY)！"
+        return 1
+    fi
+
+    load_xray_meta 2>/dev/null || true
+    local local_ver latest_ver
+    local_ver=$(get_local_xray_version)
+    latest_ver=$(get_latest_xray_version)
+
+    echo -e " 当前 Xray 版本: ${YELLOW}${local_ver:-未知}${PLAIN}"
+    echo -e " 官方最新版本  : ${GREEN}${latest_ver:-获取失败}${PLAIN}"
+
+    if [[ -z "$latest_ver" ]]; then
+        red "无法获取官方 XTLS/Xray-core 最新版本信息，已中止更新。"
+        return 1
+    fi
+    if [[ -n "$local_ver" && "$local_ver" == "$latest_ver" ]]; then
+        green "当前 Xray 版本 (${local_ver}) 已与官方最新版保持同步，无需重复更新。"
         return 0
     fi
 
+    if [[ "$silent" == "0" ]]; then
+        local confirm
+        read -rp "发现官方 Xray 新版本 (${latest_ver})，是否立即热更新？[Y/n]: " confirm </dev/tty
+        [[ "${confirm,,}" == "n" ]] && return 0
+    fi
+
+    local was_active=0
+    systemctl is-active --quiet xray-reality.service 2>/dev/null && was_active=1
+    local backup_bin="${XRAY_BIN}.bak.$$"
+    cp -f "$XRAY_BIN" "$backup_bin" 2>/dev/null || true
+
+    if ! install_or_upgrade_xray_core "$silent" "$latest_ver"; then
+        rm -f "$backup_bin"
+        return 1
+    fi
+
+    if [[ $was_active -eq 1 || "$silent" == "0" ]]; then
+        if ! xray_restart_and_verify; then
+            if [[ -x "$backup_bin" ]]; then
+                red "新 Xray 内核启动异常，正在自动回滚至升级前版本 (${local_ver:-backup})..."
+                mv -f "$backup_bin" "$XRAY_BIN"
+                chmod 755 "$XRAY_BIN"
+                fix_selinux_contexts
+                systemctl restart xray-reality.service >/dev/null 2>&1 || true
+            fi
+            return 1
+        fi
+    fi
+
+    rm -f "$backup_bin"
+    green "Xray 官方内核同步完成: ${local_ver:-unknown} -> ${latest_ver}"
+    return 0
+}
+
+generate_xray_uuid() {
+    local u=""
+    if [[ -x "$XRAY_BIN" ]]; then
+        u=$("$XRAY_BIN" uuid 2>/dev/null | tr -d ' \r\n')
+    fi
+    if [[ -z "$u" && -r /proc/sys/kernel/random/uuid ]]; then
+        u=$(tr -d ' \r\n' < /proc/sys/kernel/random/uuid)
+    fi
+    if [[ -z "$u" ]] && command -v uuidgen >/dev/null 2>&1; then
+        u=$(uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -d ' \r\n')
+    fi
+    [[ -n "$u" ]] && printf '%s' "$u"
+}
+
+generate_xray_reality_keypair() {
+    [[ -x "$XRAY_BIN" ]] || return 1
+    local out priv pub
+    out=$("$XRAY_BIN" x25519 2>/dev/null) || return 1
+    priv=$(awk '
+        BEGIN { IGNORECASE = 1 }
+        /^private[[:space:]]*key[[:space:]]*:/ {
+            sub(/^[^:]*:[[:space:]]*/, "")
+            gsub(/[[:space:]]+/, "")
+            print
+            exit
+        }
+    ' <<< "$out")
+    pub=$(awk '
+        BEGIN { IGNORECASE = 1 }
+        /^(public[[:space:]]*key|password([[:space:]]*\(publickey\))?)[[:space:]]*:/ {
+            sub(/^[^:]*:[[:space:]]*/, "")
+            gsub(/[[:space:]]+/, "")
+            print
+            exit
+        }
+    ' <<< "$out")
+    if [[ -z "$priv" || -z "$pub" ]]; then
+        return 1
+    fi
+    printf '%s|%s' "$priv" "$pub"
+    return 0
+}
+
+generate_xray_short_id() {
+    openssl rand -hex 4 2>/dev/null | tr -d ' \r\n'
+}
+
+verify_reality_sni() {
+    local sni="$1"
+    [[ -z "$sni" ]] && return 1
+    local out=""
+    if command -v timeout >/dev/null 2>&1; then
+        out=$(timeout 5 openssl s_client -connect "${sni}:443" -servername "${sni}" -tls1_3 -alpn h2 </dev/null 2>&1 || true)
+    else
+        out=$(openssl s_client -connect "${sni}:443" -servername "${sni}" -tls1_3 -alpn h2 </dev/null 2>&1 || true)
+    fi
+    if grep -Eq 'Protocol[[:space:]]*:[[:space:]]*TLSv1\.3|New,[[:space:]]*TLSv1\.3' <<< "$out"; then
+        if grep -Eq 'ALPN protocol:[[:space:]]*h2' <<< "$out"; then
+            green "SNI 探测通过: ${sni} 支持 TLS 1.3 + H2！"
+        else
+            green "SNI 探测通过: ${sni} 支持 TLS 1.3。"
+        fi
+        return 0
+    fi
+    return 1
+}
+
+build_xray_rule_arrays_from_file() {
+    local target_file="$1"
+    XR_TMP_DOMAINS_JSON=""
+    XR_TMP_IPS_JSON=""
+    [[ -f "$target_file" ]] || return 0
+
+    local raw_line norm entry
+    declare -A seen_xr=()
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        norm=$(normalize_warp_rule_entry "$raw_line" 2>/dev/null || true)
+        [[ -z "$norm" ]] && continue
+        [[ -n "${seen_xr[$norm]:-}" ]] && continue
+        seen_xr["$norm"]=1
+
+        if [[ "$norm" == geosite:* ]]; then
+            entry="\"$(json_escape "$norm")\""
+            XR_TMP_DOMAINS_JSON="${XR_TMP_DOMAINS_JSON:+${XR_TMP_DOMAINS_JSON}, }${entry}"
+        elif [[ "$norm" == geoip:* ]]; then
+            entry="\"$(json_escape "$norm")\""
+            XR_TMP_IPS_JSON="${XR_TMP_IPS_JSON:+${XR_TMP_IPS_JSON}, }${entry}"
+        elif [[ "$norm" == domain:* ]]; then
+            local dval="${norm#domain:}"
+            if [[ "$dval" == \*.* ]]; then
+                entry="\"$(json_escape "domain:${dval#*.}")\""
+            elif [[ "$dval" == *\** ]]; then
+                local clean_d="${dval//\*/}"
+                clean_d="${clean_d#.}"
+                [[ -z "$clean_d" ]] && continue
+                entry="\"$(json_escape "domain:${clean_d}")\""
+            else
+                entry="\"$(json_escape "full:${dval}")\""
+            fi
+            XR_TMP_DOMAINS_JSON="${XR_TMP_DOMAINS_JSON:+${XR_TMP_DOMAINS_JSON}, }${entry}"
+        elif [[ "$norm" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]{1,2})?$ ]] || [[ "$norm" == *:* ]]; then
+            entry="\"$(json_escape "$norm")\""
+            XR_TMP_IPS_JSON="${XR_TMP_IPS_JSON:+${XR_TMP_IPS_JSON}, }${entry}"
+        else
+            entry="\"$(json_escape "domain:${norm}")\""
+            XR_TMP_DOMAINS_JSON="${XR_TMP_DOMAINS_JSON:+${XR_TMP_DOMAINS_JSON}, }${entry}"
+        fi
+    done < "$target_file"
+}
+
+emit_xray_isp_outbound_json() {
+    local proto="${HY_ISP_PROTO:-socks5}"
+    local host="${HY_ISP_HOST:-}"
+    local port="${HY_ISP_PORT:-}"
+    local user="${HY_ISP_USER:-}"
+    local pass="${HY_ISP_PASS:-}"
+    local esc_host esc_user esc_pass
+    esc_host=$(json_escape "$host")
+    esc_user=$(json_escape "$user")
+    esc_pass=$(json_escape "$pass")
+
+    local xproto="socks"
+    [[ "$proto" == "http" ]] && xproto="http"
+
+    local auth_part=""
+    if [[ -n "$user" || -n "$pass" ]]; then
+        auth_part=", \"user\": \"${esc_user}\", \"pass\": \"${esc_pass}\""
+    fi
+    printf '    {"tag": "isp", "protocol": "%s", "settings": {"address": "%s", "port": %s%s}}' \
+        "$xproto" "$esc_host" "$port" "$auth_part"
+}
+
+emit_xray_warp_outbound_json() {
+    local socks_addr="$1"
+    local whost wport
+    whost="${socks_addr%:*}"
+    wport="${socks_addr##*:}"
+    whost="${whost#\[}"
+    whost="${whost%\]}"
+    printf '    {"tag": "warp", "protocol": "socks", "settings": {"address": "%s", "port": %s}}' \
+        "$(json_escape "$whost")" "$wport"
+}
+
+emit_xray_direct_outbound_json() {
+    local strategy="${XR_IP_STRATEGY:-AsIs}"
+    if [[ "$strategy" == "UseIPv4v6" || "$strategy" == "UseIPv6v4" ]]; then
+        printf '    {"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "%s"}}}' "$strategy"
+    else
+        printf '    {"tag": "direct", "protocol": "freedom"}'
+    fi
+}
+
+xray_detect_listen_addr() {
+    if [[ -f /proc/net/if_inet6 ]]; then
+        local bind_only=""
+        bind_only=$(sysctl -n net.ipv6.bindv6only 2>/dev/null || echo "0")
+        if [[ "$bind_only" == "0" ]] && ip -6 addr show scope global 2>/dev/null | grep -q 'inet6 '; then
+            echo "::"
+            return 0
+        fi
+    fi
+    echo "0.0.0.0"
+}
+
+print_plain_qr_if_requested() {
+    local url_file="$1"
+    [[ -s "$url_file" ]] || return 0
+    if command -v qrencode >/dev/null 2>&1; then
+        local qr_opt=""
+        read -rp "是否在终端打印 Reality 节点二维码？[y/N]: " qr_opt </dev/tty
+        if [[ "${qr_opt,,}" == "y" || "$qr_opt" == "1" ]]; then
+            echo ""
+            cyan "请使用客户端扫描下方二维码:"
+            local url_txt
+            url_txt=$(tr -d '\015\012' < "$url_file")
+            if ! printf '%s' "$url_txt" | qrencode -t UTF8 -l L -m 2 2>/dev/null; then
+                printf '%s' "$url_txt" | qrencode -t ANSIUTF8 -l L -m 2 2>/dev/null || true
+            fi
+        fi
+    else
+        yellow "提示: 如需在终端直接打印二维码，可安装 qrencode (apt/dnf install qrencode)。"
+    fi
+}
+
+rebuild_clash_meta_yaml() {
+    mkdir -p "$CLIENT_DIR"
+    local has_hy2=0 has_xr=0
+    local cur_hy_cert_mode="" cur_hy_domain="" cur_hy_port="" cur_hy_hop="0" cur_hy_hop_end=""
+    local cur_hy_pwd="" cur_hy_obfs="0" cur_hy_obfs_pwd="" cur_hy_pin="" cur_hy_v4="" cur_hy_v6=""
+    if [[ -x "$BIN_PATH" && -f "$META_FILE" ]]; then
+        (
+            # shellcheck disable=SC1090
+            source "$META_FILE"
+        ) >/dev/null 2>&1 && has_hy2=1
+        cur_hy_cert_mode=$(bash -c 'source "$1"; printf "%s" "${HY_CERT_MODE:-}"' -- "$META_FILE" 2>/dev/null || true)
+        cur_hy_domain=$(bash -c 'source "$1"; printf "%s" "${HY_DOMAIN:-}"' -- "$META_FILE" 2>/dev/null || true)
+        cur_hy_port=$(bash -c 'source "$1"; printf "%s" "${HY_PORT:-}"' -- "$META_FILE" 2>/dev/null || true)
+        cur_hy_hop=$(bash -c 'source "$1"; printf "%s" "${HY_HOP_ENABLE:-0}"' -- "$META_FILE" 2>/dev/null || true)
+        cur_hy_hop_end=$(bash -c 'source "$1"; printf "%s" "${HY_HOP_END:-}"' -- "$META_FILE" 2>/dev/null || true)
+        cur_hy_pwd=$(bash -c 'source "$1"; printf "%s" "${HY_AUTH_PWD:-}"' -- "$META_FILE" 2>/dev/null || true)
+        cur_hy_obfs=$(bash -c 'source "$1"; printf "%s" "${HY_OBFS_ENABLE:-0}"' -- "$META_FILE" 2>/dev/null || true)
+        cur_hy_obfs_pwd=$(bash -c 'source "$1"; printf "%s" "${HY_OBFS_PWD:-}"' -- "$META_FILE" 2>/dev/null || true)
+        cur_hy_pin=$(bash -c 'source "$1"; printf "%s" "${HY_PIN_SHA256:-}"' -- "$META_FILE" 2>/dev/null || true)
+        cur_hy_v4=$(bash -c 'source "$1"; printf "%s" "${HY_IPV4:-}"' -- "$META_FILE" 2>/dev/null || true)
+        cur_hy_v6=$(bash -c 'source "$1"; printf "%s" "${HY_IPV6:-}"' -- "$META_FILE" 2>/dev/null || true)
+    fi
+
+    local cur_xr_port="" cur_xr_uuid="" cur_xr_pub="" cur_xr_sid="" cur_xr_sni="" cur_xr_fp=""
+    if [[ -x "$XRAY_BIN" && -f "$XRAY_META_FILE" ]]; then
+        has_xr=1
+        cur_xr_port=$(bash -c 'source "$1"; printf "%s" "${XR_PORT:-}"' -- "$XRAY_META_FILE" 2>/dev/null || true)
+        cur_xr_uuid=$(bash -c 'source "$1"; printf "%s" "${XR_UUID:-}"' -- "$XRAY_META_FILE" 2>/dev/null || true)
+        cur_xr_pub=$(bash -c 'source "$1"; printf "%s" "${XR_PUB_KEY:-}"' -- "$XRAY_META_FILE" 2>/dev/null || true)
+        cur_xr_sid=$(bash -c 'source "$1"; printf "%s" "${XR_SID:-}"' -- "$XRAY_META_FILE" 2>/dev/null || true)
+        cur_xr_sni=$(bash -c 'source "$1"; printf "%s" "${XR_SNI:-addons.mozilla.org}"' -- "$XRAY_META_FILE" 2>/dev/null || true)
+        cur_xr_fp=$(bash -c 'source "$1"; printf "%s" "${XR_FP:-chrome}"' -- "$XRAY_META_FILE" 2>/dev/null || true)
+    fi
+
+    [[ $has_hy2 -eq 0 && $has_xr -eq 0 ]] && return 0
+
+    local pub_v4="${cur_hy_v4:-${IPV4:-}}"
+    local pub_v6="${cur_hy_v6:-${IPV6:-}}"
+    if [[ -z "$pub_v4" && -z "$pub_v6" ]]; then
+        get_public_ips 0
+        pub_v4="${IPV4:-}"
+        pub_v6="${IPV6:-}"
+    fi
+
+    local -a proxy_names=()
+    {
+        echo "mixed-port: 7890"
+        echo "allow-lan: false"
+        echo "mode: rule"
+        echo "log-level: info"
+        echo "ipv6: true"
+        echo "dns:"
+        echo "  enable: true"
+        echo "  enhanced-mode: fake-ip"
+        echo "  nameserver:"
+        echo "    - 8.8.8.8"
+        echo "    - 1.1.1.1"
+        echo "proxies:"
+
+        if [[ $has_hy2 -eq 1 && -n "$cur_hy_port" && -n "$cur_hy_pwd" ]]; then
+            local hop_on=0 insecure_b="false"
+            [[ "$cur_hy_hop" == "1" ]] && is_valid_port "$cur_hy_port" && is_valid_port "$cur_hy_hop_end" && (( cur_hy_hop_end > cur_hy_port )) && hop_on=1
+            [[ "$cur_hy_cert_mode" == "selfsigned" ]] && insecure_b="true"
+            local esc_hpwd esc_hdom esc_hobfs
+            esc_hpwd=$(yaml_escape "$cur_hy_pwd")
+            esc_hdom=$(yaml_escape "$cur_hy_domain")
+            esc_hobfs=$(yaml_escape "$cur_hy_obfs_pwd")
+
+            if [[ "$cur_hy_cert_mode" != "selfsigned" && -n "$cur_hy_domain" ]]; then
+                proxy_names+=("Hy2-Domain")
+                echo "  - name: Hy2-Domain"
+                echo "    type: hysteria2"
+                echo "    server: \"${cur_hy_domain}\""
+                echo "    port: ${cur_hy_port}"
+                if [[ $hop_on -eq 1 ]]; then
+                    echo "    ports: \"${cur_hy_port}-${cur_hy_hop_end}\""
+                    echo "    hop-interval: 30"
+                fi
+                echo "    password: \"${esc_hpwd}\""
+                if [[ "$cur_hy_obfs" == "1" && -n "$cur_hy_obfs_pwd" ]]; then
+                    echo "    obfs: salamander"
+                    echo "    obfs-password: \"${esc_hobfs}\""
+                fi
+                echo "    sni: \"${esc_hdom}\""
+                echo "    skip-cert-verify: ${insecure_b}"
+            fi
+
+            if [[ -n "$pub_v4" ]]; then
+                proxy_names+=("Hy2-IPv4")
+                echo "  - name: Hy2-IPv4"
+                echo "    type: hysteria2"
+                echo "    server: \"${pub_v4}\""
+                echo "    port: ${cur_hy_port}"
+                if [[ $hop_on -eq 1 ]]; then
+                    echo "    ports: \"${cur_hy_port}-${cur_hy_hop_end}\""
+                    echo "    hop-interval: 30"
+                fi
+                echo "    password: \"${esc_hpwd}\""
+                if [[ "$cur_hy_obfs" == "1" && -n "$cur_hy_obfs_pwd" ]]; then
+                    echo "    obfs: salamander"
+                    echo "    obfs-password: \"${esc_hobfs}\""
+                fi
+                echo "    sni: \"${esc_hdom}\""
+                echo "    skip-cert-verify: ${insecure_b}"
+                if [[ "$cur_hy_cert_mode" == "selfsigned" && -n "$cur_hy_pin" ]]; then
+                    echo "    fingerprint: \"${cur_hy_pin}\""
+                fi
+            fi
+
+            if [[ -n "$pub_v6" ]]; then
+                proxy_names+=("Hy2-IPv6")
+                echo "  - name: Hy2-IPv6"
+                echo "    type: hysteria2"
+                echo "    server: \"${pub_v6}\""
+                echo "    port: ${cur_hy_port}"
+                if [[ $hop_on -eq 1 ]]; then
+                    echo "    ports: \"${cur_hy_port}-${cur_hy_hop_end}\""
+                    echo "    hop-interval: 30"
+                fi
+                echo "    password: \"${esc_hpwd}\""
+                if [[ "$cur_hy_obfs" == "1" && -n "$cur_hy_obfs_pwd" ]]; then
+                    echo "    obfs: salamander"
+                    echo "    obfs-password: \"${esc_hobfs}\""
+                fi
+                echo "    sni: \"${esc_hdom}\""
+                echo "    skip-cert-verify: ${insecure_b}"
+                if [[ "$cur_hy_cert_mode" == "selfsigned" && -n "$cur_hy_pin" ]]; then
+                    echo "    fingerprint: \"${cur_hy_pin}\""
+                fi
+            fi
+        fi
+
+        if [[ $has_xr -eq 1 && -n "$cur_xr_port" && -n "$cur_xr_uuid" && -n "$cur_xr_pub" ]]; then
+            local esc_xsni
+            esc_xsni=$(yaml_escape "$cur_xr_sni")
+            if [[ -n "$pub_v4" ]]; then
+                proxy_names+=("Reality-IPv4")
+                echo "  - name: Reality-IPv4"
+                echo "    type: vless"
+                echo "    server: \"${pub_v4}\""
+                echo "    port: ${cur_xr_port}"
+                echo "    uuid: \"${cur_xr_uuid}\""
+                echo "    network: tcp"
+                echo "    tls: true"
+                echo "    udp: true"
+                echo "    flow: xtls-rprx-vision"
+                echo "    servername: \"${esc_xsni}\""
+                echo "    client-fingerprint: ${cur_xr_fp}"
+                echo "    reality-opts:"
+                echo "      public-key: \"${cur_xr_pub}\""
+                echo "      short-id: \"${cur_xr_sid}\""
+            fi
+            if [[ -n "$pub_v6" ]]; then
+                proxy_names+=("Reality-IPv6")
+                echo "  - name: Reality-IPv6"
+                echo "    type: vless"
+                echo "    server: \"${pub_v6}\""
+                echo "    port: ${cur_xr_port}"
+                echo "    uuid: \"${cur_xr_uuid}\""
+                echo "    network: tcp"
+                echo "    tls: true"
+                echo "    udp: true"
+                echo "    flow: xtls-rprx-vision"
+                echo "    servername: \"${esc_xsni}\""
+                echo "    client-fingerprint: ${cur_xr_fp}"
+                echo "    reality-opts:"
+                echo "      public-key: \"${cur_xr_pub}\""
+                echo "      short-id: \"${cur_xr_sid}\""
+            fi
+        fi
+
+        echo ""
+        echo "proxy-groups:"
+        echo "  - name: PROXY"
+        echo "    type: select"
+        echo "    proxies:"
+        local pname
+        for pname in "${proxy_names[@]}"; do
+            echo "      - ${pname}"
+        done
+        echo "      - DIRECT"
+        echo ""
+        echo "rules:"
+        echo "  - GEOIP,CN,DIRECT"
+        echo "  - MATCH,PROXY"
+    } > "${CLIENT_DIR}/clash-meta.yaml"
+}
+
+xray_generate_client_artifacts() {
+    load_xray_meta || return 1
+    get_public_ips 0
+    local v4="${IPV4:-}" v6="${IPV6:-}"
+    if [[ -z "$v4" && -z "$v6" && -f "$META_FILE" ]]; then
+        v4=$(bash -c 'source "$1"; printf "%s" "${HY_IPV4:-}"' -- "$META_FILE" 2>/dev/null || true)
+        v6=$(bash -c 'source "$1"; printf "%s" "${HY_IPV6:-}"' -- "$META_FILE" 2>/dev/null || true)
+    fi
+
+    mkdir -p "$CLIENT_DIR"
+    rm -f "${CLIENT_DIR}/vless_v4.txt" "${CLIENT_DIR}/vless_v6.txt"
+
+    local enc_sni enc_pbk
+    enc_sni=$(urlencode "$XR_SNI")
+    enc_pbk=$(urlencode "$XR_PUB_KEY")
+
+    if [[ -n "$v4" ]]; then
+        echo "vless://${XR_UUID}@${v4}:${XR_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${enc_sni}&fp=${XR_FP}&pbk=${enc_pbk}&sid=${XR_SID}&type=tcp#Reality-IPv4" > "${CLIENT_DIR}/vless_v4.txt"
+    fi
+    if [[ -n "$v6" ]]; then
+        echo "vless://${XR_UUID}@[${v6}]:${XR_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${enc_sni}&fp=${XR_FP}&pbk=${enc_pbk}&sid=${XR_SID}&type=tcp#Reality-IPv6" > "${CLIENT_DIR}/vless_v6.txt"
+    fi
+
+    local primary_addr="${v4:-$v6}"
+    if [[ -n "$primary_addr" ]]; then
+        cat > "${CLIENT_DIR}/vless-reality-client.json" << EOF
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [
+    {"port": 1080, "listen": "127.0.0.1", "protocol": "socks", "settings": {"udp": true}, "sniffing": {"enabled": true, "destOverride": ["http", "tls"]}}
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "address": "$(json_escape "$primary_addr")",
+        "port": ${XR_PORT},
+        "id": "$(json_escape "$XR_UUID")",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "$(json_escape "$XR_SNI")",
+          "fingerprint": "$(json_escape "$XR_FP")",
+          "publicKey": "$(json_escape "$XR_PUB_KEY")",
+          "shortId": "$(json_escape "$XR_SID")",
+          "spiderX": "/"
+        }
+      }
+    },
+    {"tag": "direct", "protocol": "freedom"}
+  ],
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {"type": "field", "outboundTag": "direct", "ip": ["geoip:private", "geoip:cn"]},
+      {"type": "field", "outboundTag": "direct", "domain": ["geosite:cn"]}
+    ]
+  }
+}
+EOF
+    fi
+
+    rebuild_clash_meta_yaml
+}
+
+xray_rebuild_configs() {
+    local old_tcp_port="${1:-}"
+    load_xray_meta || return 1
+
+    # 如需跟随 Hy2 出口，先安全加载 Hy2 侧变量
+    local isp_mode="off" warp_mode="off" warp_socks=""
+    if [[ "${XR_FOLLOW_OUTBOUND:-1}" == "1" ]]; then
+        if [[ -f "$META_FILE" ]]; then
+            # shellcheck disable=SC1090
+            source "$META_FILE"
+            HY_ISP_MODE="${HY_ISP_MODE:-off}"
+            HY_ISP_PROTO="${HY_ISP_PROTO:-socks5}"
+            HY_ISP_HOST="${HY_ISP_HOST:-}"
+            HY_ISP_PORT="${HY_ISP_PORT:-}"
+            HY_ISP_USER="${HY_ISP_USER:-}"
+            HY_ISP_PASS="${HY_ISP_PASS:-}"
+            HY_WARP_MODE="${HY_WARP_MODE:-off}"
+            HY_WARP_SOCKS_ADDR="${HY_WARP_SOCKS_ADDR:-127.0.0.1:40000}"
+        fi
+        isp_mode="${HY_ISP_MODE:-off}"
+        warp_mode="${HY_WARP_MODE:-off}"
+        if [[ "$isp_mode" == "global" || "$isp_mode" == "split" ]]; then
+            is_isp_configured || isp_mode="off"
+        fi
+        if [[ "$warp_mode" == "global" || "$warp_mode" == "split" ]]; then
+            warp_socks=$(detect_active_warp_socks 2>/dev/null || true)
+            if [[ -z "$warp_socks" ]]; then
+                yellow "提示: 未检测到运行中的 WARP SOCKS5 代理，Reality 暂不对该出口分流。" >&2
+                warp_mode="off"
+            fi
+        fi
+    fi
+
+    local listen_addr
+    listen_addr=$(xray_detect_listen_addr)
+
+    local dns_block=""
+    if [[ -n "${XR_DNS_MODE:-system}" && "${XR_DNS_MODE:-system}" != "system" ]]; then
+        dns_block="  \"dns\": {\"servers\": [\"$(json_escape "$XR_DNS_MODE")\"]},"
+    fi
+
+    local -a out_items=()
+    local -a rule_items=()
+
+    # 安全规则 (私有网段必拦，BT 默认拦，广告/CN 可选)
+    rule_items+=('    {"type": "field", "ip": ["geoip:private"], "outboundTag": "block"}')
+    if [[ "${XR_BAN_BT:-1}" == "1" ]]; then
+        rule_items+=('    {"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"}')
+    fi
+    if [[ "${XR_BAN_AD:-0}" == "1" ]]; then
+        rule_items+=('    {"type": "field", "domain": ["geosite:category-ads-all"], "outboundTag": "block"}')
+    fi
+    if [[ "${XR_BAN_CN:-0}" == "1" ]]; then
+        rule_items+=('    {"type": "field", "ip": ["geoip:cn"], "outboundTag": "block"}')
+    fi
+
+    # 出口顺序决定 Xray 默认兜底出站 (第一个 outbound 即默认)
+    if [[ "$isp_mode" == "global" ]]; then
+        out_items+=("$(emit_xray_isp_outbound_json)")
+        out_items+=("$(emit_xray_direct_outbound_json)")
+        out_items+=('    {"tag": "block", "protocol": "blackhole"}')
+    elif [[ "$warp_mode" == "global" && "$isp_mode" == "off" ]]; then
+        out_items+=("$(emit_xray_warp_outbound_json "$warp_socks")")
+        out_items+=("$(emit_xray_direct_outbound_json)")
+        out_items+=('    {"tag": "block", "protocol": "blackhole"}')
+    else
+        if [[ "$warp_mode" == "global" ]]; then
+            out_items+=("$(emit_xray_warp_outbound_json "$warp_socks")")
+            out_items+=("$(emit_xray_direct_outbound_json)")
+        else
+            out_items+=("$(emit_xray_direct_outbound_json)")
+            if [[ "$warp_mode" == "split" ]]; then
+                out_items+=("$(emit_xray_warp_outbound_json "$warp_socks")")
+            fi
+        fi
+        if [[ "$isp_mode" == "split" ]]; then
+            out_items+=("$(emit_xray_isp_outbound_json)")
+            ensure_isp_rules_file
+            build_xray_rule_arrays_from_file "$ISP_RULES_FILE"
+            if [[ -n "$XR_TMP_DOMAINS_JSON" ]]; then
+                rule_items+=("    {\"type\": \"field\", \"domain\": [${XR_TMP_DOMAINS_JSON}], \"outboundTag\": \"isp\"}")
+            fi
+            if [[ -n "$XR_TMP_IPS_JSON" ]]; then
+                rule_items+=("    {\"type\": \"field\", \"ip\": [${XR_TMP_IPS_JSON}], \"outboundTag\": \"isp\"}")
+            fi
+        fi
+        if [[ "$warp_mode" == "split" ]]; then
+            ensure_warp_rules_file
+            build_xray_rule_arrays_from_file "$WARP_RULES_FILE"
+            if [[ -n "$XR_TMP_DOMAINS_JSON" ]]; then
+                rule_items+=("    {\"type\": \"field\", \"domain\": [${XR_TMP_DOMAINS_JSON}], \"outboundTag\": \"warp\"}")
+            fi
+            if [[ -n "$XR_TMP_IPS_JSON" ]]; then
+                rule_items+=("    {\"type\": \"field\", \"ip\": [${XR_TMP_IPS_JSON}], \"outboundTag\": \"warp\"}")
+            fi
+        fi
+        out_items+=('    {"tag": "block", "protocol": "blackhole"}')
+    fi
+
+    mkdir -p "$XRAY_CONF_DIR"
+    local tmp_json="${XRAY_CONF_FILE%.json}.tmp.$$.json"
+    local i
+    {
+        echo "{"
+        echo "  \"log\": {\"loglevel\": \"warning\"},"
+        [[ -n "$dns_block" ]] && echo "$dns_block"
+        echo "  \"inbounds\": ["
+        echo "    {"
+        echo "      \"tag\": \"vless-reality\","
+        echo "      \"listen\": \"${listen_addr}\","
+        echo "      \"port\": ${XR_PORT},"
+        echo "      \"protocol\": \"vless\","
+        echo "      \"settings\": {"
+        echo "        \"clients\": ["
+        echo "          {\"id\": \"$(json_escape "$XR_UUID")\", \"flow\": \"xtls-rprx-vision\"}"
+        echo "        ],"
+        echo "        \"decryption\": \"none\""
+        echo "      },"
+        echo "      \"streamSettings\": {"
+        echo "        \"network\": \"tcp\","
+        echo "        \"security\": \"reality\","
+        echo "        \"realitySettings\": {"
+        echo "          \"dest\": \"$(json_escape "${XR_SNI}:443")\","
+        echo "          \"serverNames\": [\"$(json_escape "$XR_SNI")\"],"
+        echo "          \"privateKey\": \"$(json_escape "$XR_PRIV_KEY")\","
+        echo "          \"shortIds\": [\"$(json_escape "$XR_SID")\"]"
+        echo "        }"
+        echo "      },"
+        echo "      \"sniffing\": {\"enabled\": true, \"destOverride\": [\"http\", \"tls\", \"quic\"], \"routeOnly\": true}"
+        echo "    }"
+        echo "  ],"
+        echo "  \"outbounds\": ["
+        for (( i = 0; i < ${#out_items[@]}; i++ )); do
+            if (( i + 1 < ${#out_items[@]} )); then
+                echo "${out_items[$i]},"
+            else
+                echo "${out_items[$i]}"
+            fi
+        done
+        echo "  ],"
+        echo "  \"routing\": {"
+        echo "    \"domainStrategy\": \"IPIfNonMatch\","
+        echo "    \"rules\": ["
+        for (( i = 0; i < ${#rule_items[@]}; i++ )); do
+            if (( i + 1 < ${#rule_items[@]} )); then
+                echo "${rule_items[$i]},"
+            else
+                echo "${rule_items[$i]}"
+            fi
+        done
+        echo "    ]"
+        echo "  }"
+        echo "}"
+    } > "$tmp_json"
+
+    if [[ -x "$XRAY_BIN" ]]; then
+        if ! XRAY_LOCATION_ASSET="$XRAY_CONF_DIR" "$XRAY_BIN" run -test -c "$tmp_json" >/dev/null 2>&1; then
+            red "错误: 生成的 VLESS-REALITY 配置预校验未通过，已保留原配置！"
+            XRAY_LOCATION_ASSET="$XRAY_CONF_DIR" "$XRAY_BIN" run -test -c "$tmp_json" 2>&1 | tail -n 20 || true
+            rm -f "$tmp_json"
+            return 1
+        fi
+    fi
+
+    mv -f "$tmp_json" "$XRAY_CONF_FILE"
+    write_xray_systemd_service
+    apply_tcp_firewall_port "$XR_PORT" "$old_tcp_port"
+    xray_generate_client_artifacts
+    return 0
+}
+
+sync_xray_if_following_outbound() {
+    [[ -x "$XRAY_BIN" && -f "$XRAY_META_FILE" ]] || return 0
+    local follow_flag=""
+    follow_flag=$(bash -c 'source "$1"; printf "%s" "${XR_FOLLOW_OUTBOUND:-1}"' -- "$XRAY_META_FILE" 2>/dev/null || echo "0")
+    [[ "$follow_flag" == "1" ]] || return 0
+    (
+        if xray_rebuild_configs "" && systemctl is-active --quiet xray-reality.service 2>/dev/null; then
+            xray_restart_and_verify >/dev/null 2>&1 || true
+        fi
+    )
+}
+
+prompt_reality_port() {
+    local old_port="${1:-${XR_PORT:-}}"
+    local p=""
+    while true; do
+        read -rp "请输入 VLESS-REALITY 监听 TCP 端口 [1-65535] (回车自动分配随机空闲端口): " p </dev/tty
+        if [[ -z "$p" ]]; then
+            p=$(pick_random_free_tcp_port "$old_port" 10000 55000)
+            yellow "已自动分配空闲 TCP 端口: ${p}"
+        fi
+        if ! is_valid_port "$p"; then
+            red "端口必须为 1-65535 之间的整数！"
+            continue
+        fi
+        if [[ "$p" != "$old_port" ]] && is_tcp_port_in_use "$p"; then
+            red "TCP 端口 ${p} 已被其他程序占用，请更换！"
+            continue
+        fi
+        XR_PORT="$p"
+        break
+    done
+}
+
+prompt_reality_sni() {
+    echo ""
+    cyan "请选择 REALITY 伪装目标域名 (SNI，需支持 TLS 1.3):"
+    local i
+    for (( i = 0; i < ${#REALITY_SNI_PRESETS[@]}; i++ )); do
+        echo -e " ${GREEN}$((i + 1)).${PLAIN} ${REALITY_SNI_PRESETS[$i]}"
+    done
+    echo -e " ${GREEN}0.${PLAIN} 自定义输入其他域名"
+
+    local pick sni_val=""
+    while true; do
+        read -rp "请选择 [0-${#REALITY_SNI_PRESETS[@]}] (回车默认 1: ${REALITY_SNI_PRESETS[0]}): " pick </dev/tty
+        [[ -z "$pick" ]] && pick=1
+        if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#REALITY_SNI_PRESETS[@]} )); then
+            sni_val="${REALITY_SNI_PRESETS[$((pick - 1))]}"
+        elif [[ "$pick" == "0" ]]; then
+            read -rp "请输入自定义 SNI 域名 (如 www.cloudflare.com): " sni_val </dev/tty
+            sni_val=$(sanitize_domain "$sni_val")
+            if [[ -z "$sni_val" || "$sni_val" != *.* ]]; then
+                red "域名格式无效，请重新输入！"
+                continue
+            fi
+        else
+            red "无效选项！"
+            continue
+        fi
+
+        cyan "正在探测 ${sni_val}:443 的 TLS 1.3 支持情况..."
+        if verify_reality_sni "$sni_val"; then
+            XR_SNI="$sni_val"
+            break
+        else
+            yellow "警告: 无法确认 ${sni_val}:443 支持 TLS 1.3 (可能超时或版本过低)。"
+            local force_sni
+            read -rp "是否仍使用 ${sni_val}？[y/N]: " force_sni </dev/tty
+            if [[ "${force_sni,,}" == "y" ]]; then
+                XR_SNI="$sni_val"
+                break
+            fi
+        fi
+    done
+}
+
+prompt_reality_fp() {
+    echo ""
+    cyan "请选择客户端 uTLS 指纹 (Fingerprint):"
+    local i
+    for (( i = 0; i < ${#REALITY_FP_LIST[@]}; i++ )); do
+        echo -e " ${GREEN}$((i + 1)).${PLAIN} ${REALITY_FP_LIST[$i]}"
+    done
+    local pick
+    read -rp "请选择 [1-${#REALITY_FP_LIST[@]}] (回车默认 1: chrome): " pick </dev/tty
+    [[ -z "$pick" ]] && pick=1
+    if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#REALITY_FP_LIST[@]} )); then
+        XR_FP="${REALITY_FP_LIST[$((pick - 1))]}"
+    else
+        XR_FP="chrome"
+    fi
+    green "uTLS 指纹已设置为: ${XR_FP}"
+}
+
+xray_show_conf() {
+    local non_interactive="${1:-0}"
+    if ! load_xray_meta; then
+        red "尚未配置 VLESS-REALITY，请先执行一键安装！"
+        return 1
+    fi
+    local xr_ver
+    xr_ver=$(get_local_xray_version)
+    echo ""
+    echo "================================================================================"
+    green " VLESS-REALITY 节点配置总览 (Xray ${xr_ver:-未知})"
+    echo "================================================================================"
+    echo -e " 协议 / 流控 : ${YELLOW}VLESS + TCP + REALITY + xtls-rprx-vision${PLAIN}"
+    echo -e " 监听端口    : ${YELLOW}TCP ${XR_PORT}${PLAIN}"
+    echo -e " 用户 UUID   : ${YELLOW}${XR_UUID}${PLAIN}"
+    echo -e " 伪装 SNI    : ${CYAN}${XR_SNI}${PLAIN}"
+    echo -e " 客户端指纹  : ${CYAN}${XR_FP}${PLAIN}"
+    echo -e " Public Key  : ${CYAN}${XR_PUB_KEY}${PLAIN}"
+    echo -e " Short ID    : ${CYAN}${XR_SID}${PLAIN}"
+    echo -e " 出口分流    : $([[ "${XR_FOLLOW_OUTBOUND:-1}" == "1" ]] && echo -e "${GREEN}跟随 Hy2 静态 ISP / WARP 规则${PLAIN}" || echo -e "${YELLOW}独立纯直连${PLAIN}")"
+    echo -e " 安全规则    : 屏蔽BT=$([[ "${XR_BAN_BT:-1}" == "1" ]] && echo "开" || echo "关") | 屏蔽广告=$([[ "${XR_BAN_AD:-0}" == "1" ]] && echo "开" || echo "关") | 屏蔽CN=$([[ "${XR_BAN_CN:-0}" == "1" ]] && echo "开" || echo "关")"
+    echo "--------------------------------------------------------------------------------"
+    echo -e " 客户端配置路径:"
+    echo -e "  - Xray 客户端 JSON : ${CYAN}${CLIENT_DIR}/vless-reality-client.json${PLAIN}"
+    echo -e "  - Clash/Mihomo(合并): ${CYAN}${CLIENT_DIR}/clash-meta.yaml${PLAIN}"
+    echo "--------------------------------------------------------------------------------"
+    if [[ -f "${CLIENT_DIR}/vless_v4.txt" ]]; then
+        green "【VLESS-REALITY IPv4 链接】:"
+        cat "${CLIENT_DIR}/vless_v4.txt"
+        echo ""
+    fi
+    if [[ -f "${CLIENT_DIR}/vless_v6.txt" ]]; then
+        green "【VLESS-REALITY IPv6 链接】:"
+        cat "${CLIENT_DIR}/vless_v6.txt"
+        echo ""
+    fi
+
+    if [[ "$non_interactive" != "1" ]]; then
+        local qr_file=""
+        [[ -f "${CLIENT_DIR}/vless_v4.txt" ]] && qr_file="${CLIENT_DIR}/vless_v4.txt"
+        [[ -z "$qr_file" && -f "${CLIENT_DIR}/vless_v6.txt" ]] && qr_file="${CLIENT_DIR}/vless_v6.txt"
+        [[ -n "$qr_file" ]] && print_plain_qr_if_requested "$qr_file"
+    fi
+    echo "================================================================================"
+}
+
+xray_install_or_redeploy() {
+    ensure_base_deps
+    persist_self_script || true
+
+    local old_port="" reuse_old=0
+    if [[ -x "$XRAY_BIN" ]] && load_xray_meta 2>/dev/null && [[ -n "${XR_PORT:-}" ]]; then
+        old_port="$XR_PORT"
+        yellow "检测到已部署 VLESS-REALITY (TCP ${XR_PORT} / SNI: ${XR_SNI})！"
+        xray_show_conf 1
+        local re_opt
+        read -rp "是否继续重新部署？[y/N] (回车默认取消): " re_opt </dev/tty
+        [[ "${re_opt,,}" != "y" ]] && { green "已保留现有 Reality 配置。"; return 0; }
+        local ru_opt
+        read -rp "是否沿用原端口 (TCP ${old_port}) 和 UUID？[Y/n]: " ru_opt </dev/tty
+        [[ "${ru_opt,,}" != "n" ]] && reuse_old=1
+    fi
+
+    green "正在探测本机公网 IP..."
+    get_public_ips 1
+    if [[ -z "$IPV4" && -z "$IPV6" ]]; then
+        red "错误: 无法获取本机公网 IPv4/IPv6！"
+        return 1
+    fi
+
+    optimize_network_kernel
+    install_or_upgrade_xray_core 0 || return 1
+
+    if [[ $reuse_old -eq 0 ]]; then
+        XR_PORT=""
+        XR_UUID=$(generate_xray_uuid)
+        XR_BAN_BT="${XR_BAN_BT:-1}"
+        XR_BAN_AD="${XR_BAN_AD:-0}"
+        XR_BAN_CN="${XR_BAN_CN:-0}"
+        XR_IP_STRATEGY="${XR_IP_STRATEGY:-AsIs}"
+        XR_DNS_MODE="${XR_DNS_MODE:-system}"
+        XR_FOLLOW_OUTBOUND="${XR_FOLLOW_OUTBOUND:-1}"
+        prompt_reality_port "$old_port"
+    fi
+
+    local kp
+    kp=$(generate_xray_reality_keypair) || {
+        red "生成 x25519 密钥对失败！请检查 xray x25519 输出。"
+        return 1
+    }
+    XR_PRIV_KEY="${kp%%|*}"
+    XR_PUB_KEY="${kp##*|}"
+    XR_SID=$(generate_xray_short_id)
+    [[ -z "$XR_UUID" ]] && XR_UUID=$(generate_xray_uuid)
+    XR_FP="${XR_FP:-chrome}"
+
+    prompt_reality_sni
+
+    save_xray_meta
+    xray_rebuild_configs "$old_port" || return 1
+    xray_restart_and_verify && xray_show_conf 0
+}
+
+xray_modify_params_menu() {
+    if ! load_xray_meta; then
+        red "尚未安装 VLESS-REALITY！"
+        return 1
+    fi
+    while true; do
+        echo ""
+        cyan "--- 快捷修改 VLESS-REALITY 参数 ---"
+        echo -e " ${GREEN}1.${PLAIN} 修改监听端口        (当前: ${YELLOW}TCP ${XR_PORT}${PLAIN})"
+        echo -e " ${GREEN}2.${PLAIN} 更换 UUID           (当前: ${YELLOW}${XR_UUID}${PLAIN})"
+        echo -e " ${GREEN}3.${PLAIN} 修改 SNI 伪装域名   (当前: ${CYAN}${XR_SNI}${PLAIN})"
+        echo -e " ${GREEN}4.${PLAIN} 重置 x25519 密钥与 Short ID"
+        echo -e " ${GREEN}5.${PLAIN} 切换客户端 uTLS 指纹 (当前: ${CYAN}${XR_FP}${PLAIN})"
+        echo -e " ${GREEN}0.${PLAIN} 返回上一级"
+        local opt changed=0 old_p="$XR_PORT"
+        read -rp "请选择 [0-5]: " opt </dev/tty
+        case "$opt" in
+            1) prompt_reality_port "$old_p"; changed=1 ;;
+            2)
+                local nu
+                read -rp "请输入新 UUID (回车自动生成): " nu </dev/tty
+                [[ -z "$nu" ]] && nu=$(generate_xray_uuid)
+                XR_UUID="$nu"; changed=1
+                ;;
+            3) prompt_reality_sni; changed=1 ;;
+            4)
+                local kp
+                if kp=$(generate_xray_reality_keypair); then
+                    XR_PRIV_KEY="${kp%%|*}"
+                    XR_PUB_KEY="${kp##*|}"
+                    XR_SID=$(generate_xray_short_id)
+                    green "已生成全新 x25519 密钥对与 Short ID (${XR_SID})！"
+                    changed=1
+                else
+                    red "密钥生成失败！"
+                fi
+                ;;
+            5) prompt_reality_fp; changed=1 ;;
+            0) break ;;
+            *) red "无效选项！" ;;
+        esac
+
+        if [[ $changed -eq 1 ]]; then
+            save_xray_meta
+            if xray_rebuild_configs "$old_p"; then
+                xray_restart_and_verify
+                green "Reality 参数与客户端链接已同步更新！"
+            fi
+        fi
+    done
+}
+
+xray_routing_advanced_menu() {
+    if ! load_xray_meta; then
+        red "尚未安装 VLESS-REALITY！"
+        return 1
+    fi
+    while true; do
+        local dns_label="系统默认"
+        [[ "${XR_DNS_MODE:-system}" != "system" ]] && dns_label="$XR_DNS_MODE"
+        echo ""
+        cyan "--- VLESS-REALITY 安全路由与高级设置 ---"
+        echo -e " ${GREEN}1.${PLAIN} 出口分流联动  : $([[ "${XR_FOLLOW_OUTBOUND:-1}" == "1" ]] && echo -e "${GREEN}跟随 Hy2 静态 ISP / WARP 规则${PLAIN}" || echo -e "${YELLOW}独立纯直连${PLAIN}")"
+        echo -e " ${GREEN}2.${PLAIN} 屏蔽 BT 下载  : $([[ "${XR_BAN_BT:-1}" == "1" ]] && echo -e "${GREEN}已开启 (推荐防封号)${PLAIN}" || echo -e "${YELLOW}已关闭${PLAIN}")"
+        echo -e " ${GREEN}3.${PLAIN} 屏蔽常见广告  : $([[ "${XR_BAN_AD:-0}" == "1" ]] && echo -e "${GREEN}已开启${PLAIN}" || echo -e "${YELLOW}已关闭${PLAIN}")"
+        echo -e " ${GREEN}4.${PLAIN} 屏蔽中国 IP   : $([[ "${XR_BAN_CN:-0}" == "1" ]] && echo -e "${GREEN}已开启${PLAIN}" || echo -e "${YELLOW}已关闭${PLAIN}")"
+        echo -e " ${GREEN}5.${PLAIN} 出站 IP 优先级: ${CYAN}${XR_IP_STRATEGY:-AsIs}${PLAIN}"
+        echo -e " ${GREEN}6.${PLAIN} 内置 DNS 设置 : ${CYAN}${dns_label}${PLAIN}"
+        echo -e " ${GREEN}0.${PLAIN} 返回上一级"
+        local opt changed=0
+        read -rp "请选择 [0-6]: " opt </dev/tty
+        case "$opt" in
+            1) [[ "${XR_FOLLOW_OUTBOUND:-1}" == "1" ]] && XR_FOLLOW_OUTBOUND="0" || XR_FOLLOW_OUTBOUND="1"; changed=1 ;;
+            2) [[ "${XR_BAN_BT:-1}" == "1" ]] && XR_BAN_BT="0" || XR_BAN_BT="1"; changed=1 ;;
+            3) [[ "${XR_BAN_AD:-0}" == "1" ]] && XR_BAN_AD="0" || XR_BAN_AD="1"; changed=1 ;;
+            4) [[ "${XR_BAN_CN:-0}" == "1" ]] && XR_BAN_CN="0" || XR_BAN_CN="1"; changed=1 ;;
+            5)
+                echo -e " ${GREEN}1.${PLAIN} AsIs (系统默认自动)  ${GREEN}2.${PLAIN} UseIPv4v6 (优先 IPv4)  ${GREEN}3.${PLAIN} UseIPv6v4 (优先 IPv6)"
+                local ip_opt
+                read -rp "请选择 [1-3]: " ip_opt </dev/tty
+                case "$ip_opt" in
+                    2) XR_IP_STRATEGY="UseIPv4v6"; changed=1 ;;
+                    3) XR_IP_STRATEGY="UseIPv6v4"; changed=1 ;;
+                    1) XR_IP_STRATEGY="AsIs"; changed=1 ;;
+                esac
+                ;;
+            6)
+                echo -e " ${GREEN}1.${PLAIN} 系统默认"
+                echo -e " ${GREEN}2.${PLAIN} 1.1.1.1"
+                echo -e " ${GREEN}3.${PLAIN} 8.8.8.8"
+                echo -e " ${GREEN}4.${PLAIN} https+local://cloudflare-dns.com/dns-query"
+                echo -e " ${GREEN}5.${PLAIN} https+local://dns.google/dns-query"
+                echo -e " ${GREEN}6.${PLAIN} 自定义"
+                local d_opt
+                read -rp "请选择 [1-6]: " d_opt </dev/tty
+                case "$d_opt" in
+                    1) XR_DNS_MODE="system"; changed=1 ;;
+                    2) XR_DNS_MODE="1.1.1.1"; changed=1 ;;
+                    3) XR_DNS_MODE="8.8.8.8"; changed=1 ;;
+                    4) XR_DNS_MODE="https+local://cloudflare-dns.com/dns-query"; changed=1 ;;
+                    5) XR_DNS_MODE="https+local://dns.google/dns-query"; changed=1 ;;
+                    6)
+                        local custom_dns
+                        read -rp "请输入 DNS 地址: " custom_dns </dev/tty
+                        [[ -n "$custom_dns" ]] && { XR_DNS_MODE="$custom_dns"; changed=1; }
+                        ;;
+                esac
+                ;;
+            0) break ;;
+            *) red "无效选项！" ;;
+        esac
+
+        if [[ $changed -eq 1 ]]; then
+            save_xray_meta
+            if xray_rebuild_configs ""; then
+                xray_restart_and_verify
+                green "安全路由/高级设置已应用！"
+            fi
+        fi
+    done
+}
+
+xray_service_control_menu() {
+    if [[ ! -x "$XRAY_BIN" ]]; then
+        red "尚未安装 VLESS-REALITY！"
+        return 1
+    fi
+    while true; do
+        echo ""
+        cyan "--- VLESS-REALITY 服务控制 [当前状态: $(get_xray_service_status_text)] ---"
+        echo -e " ${GREEN}1.${PLAIN} 启动服务"
+        echo -e " ${GREEN}2.${PLAIN} 停止服务"
+        echo -e " ${GREEN}3.${PLAIN} 重启服务并校验监听"
+        echo -e " ${GREEN}4.${PLAIN} 执行配置预校验 (xray run -test)"
+        echo -e " ${GREEN}5.${PLAIN} 查看最近 30 条运行日志"
+        echo -e " ${GREEN}0.${PLAIN} 返回上一级"
+        local opt
+        read -rp "请选择 [0-5]: " opt </dev/tty
+        case "$opt" in
+            1) systemctl start xray-reality.service && green "已启动。" || red "启动失败！" ;;
+            2) systemctl stop xray-reality.service && yellow "已停止。" ;;
+            3) xray_restart_and_verify ;;
+            4)
+                if XRAY_LOCATION_ASSET="$XRAY_CONF_DIR" "$XRAY_BIN" run -test -c "$XRAY_CONF_FILE"; then
+                    green "配置预校验通过！"
+                else
+                    red "配置预校验未通过！"
+                fi
+                ;;
+            5) journalctl -u xray-reality.service -n 30 --no-pager ;;
+            0) break ;;
+            *) red "无效选项！" ;;
+        esac
+    done
+}
+
+xray_uninstall() {
+    local silent_mode="${1:-0}"
+    if [[ "$silent_mode" != "1" ]]; then
+        local confirm
+        read -rp "确认卸载 VLESS-REALITY (不影响 Hysteria 2)？[y/N]: " confirm </dev/tty
+        [[ "${confirm,,}" != "y" ]] && { yellow "已取消。"; return 0; }
+    fi
+
+    local old_xr_port=""
+    if [[ -f "$XRAY_META_FILE" ]]; then
+        old_xr_port=$(awk -F= '/^XR_PORT=/{gsub(/['\''"]/, "", $2); print $2; exit}' "$XRAY_META_FILE" 2>/dev/null || true)
+    fi
+
+    systemctl stop xray-reality.service >/dev/null 2>&1 || true
+    systemctl disable xray-reality.service >/dev/null 2>&1 || true
+    rm -f "$XRAY_SERVICE_FILE" "$XRAY_BIN"
+    rm -rf "$XRAY_CONF_DIR"
+    rm -f "${CLIENT_DIR}/vless_v4.txt" "${CLIENT_DIR}/vless_v6.txt" "${CLIENT_DIR}/vless-reality-client.json"
+    if id -u "$XRAY_SERVICE_USER" >/dev/null 2>&1; then
+        userdel "$XRAY_SERVICE_USER" >/dev/null 2>&1 || true
+    fi
+    systemctl daemon-reload
+    [[ -n "$old_xr_port" ]] && close_tcp_firewall_port "$old_xr_port"
+    save_firewall >/dev/null 2>&1 || true
+
+    if [[ "$silent_mode" != "1" ]]; then
+        rebuild_clash_meta_yaml
+        green "VLESS-REALITY 已卸载清理完成 (Hysteria 2 不受影响)。"
+    fi
+}
+
+action_xray_menu() {
+    load_xray_meta 2>/dev/null || true
+    while true; do
+        echo ""
+        cyan "============================================================="
+        cyan "     VLESS-REALITY 管理中心 (官方 XTLS/Xray-core 内核)"
+        cyan "============================================================="
+        echo -e " 服务状态  : $(get_xray_summary_text)"
+        if [[ -x "$XRAY_BIN" && -f "$XRAY_META_FILE" ]]; then
+            echo -e " 伪装 SNI  : ${CYAN}${XR_SNI:-addons.mozilla.org}${PLAIN}  |  指纹: ${CYAN}${XR_FP:-chrome}${PLAIN}"
+            echo -e " 出口联动  : $([[ "${XR_FOLLOW_OUTBOUND:-1}" == "1" ]] && echo -e "${GREEN}跟随 Hy2 静态 ISP / WARP 规则${PLAIN}" || echo -e "${YELLOW}独立纯直连${PLAIN}")"
+            echo -e " 安全规则  : 屏蔽BT=$([[ "${XR_BAN_BT:-1}" == "1" ]] && echo "开" || echo "关") | 屏蔽广告=$([[ "${XR_BAN_AD:-0}" == "1" ]] && echo "开" || echo "关") | 屏蔽CN=$([[ "${XR_BAN_CN:-0}" == "1" ]] && echo "开" || echo "关") | IP=${XR_IP_STRATEGY:-AsIs}"
+        fi
+        echo "-------------------------------------------------------------"
+        echo -e " ${GREEN}1.${PLAIN} 一键安装 / 重新部署 VLESS-REALITY (免域名，自动生成密钥)"
+        echo -e " ${GREEN}2.${PLAIN} 查看 Reality 节点配置、分享链接与二维码"
+        echo -e " ${GREEN}3.${PLAIN} 快捷修改参数 (端口 / UUID / SNI / 密钥 / uTLS 指纹)"
+        echo -e " ${GREEN}4.${PLAIN} 安全路由与高级设置 (出口联动 / 屏蔽BT / 广告 / CN / IP / DNS)"
+        echo -e " ${GREEN}5.${PLAIN} 服务控制与日志 (启停 / 重启 / -test 预检 / 日志)"
+        echo -e " ${GREEN}6.${PLAIN} 立即检查并更新 Xray 官方内核 (SHA-256 校验 + 自动回滚)"
+        echo -e " ${GREEN}7.${PLAIN} 更新 Xray GeoIP / GeoSite 规则数据库"
+        echo -e " ${RED}8.${PLAIN} 卸载 VLESS-REALITY (不影响 Hysteria 2)"
+        echo -e " ${GREEN}0.${PLAIN} 返回主菜单"
+        echo "============================================================="
+        local x_opt
+        read -rp "请选择 [0-8]: " x_opt </dev/tty
+        case "$x_opt" in
+            1) xray_install_or_redeploy; pause ;;
+            2) xray_show_conf 0; pause ;;
+            3) xray_modify_params_menu ;;
+            4) xray_routing_advanced_menu ;;
+            5) xray_service_control_menu ;;
+            6) xray_core_check_and_upgrade 0; pause ;;
+            7) xray_update_geo_dat; pause ;;
+            8) xray_uninstall 0; pause ;;
+            0) break ;;
+            *) red "无效选项，请输入 0-8！" ;;
+        esac
+    done
+}
+
+# -------------------- 卸载管理 --------------------
+
+hy2_only_uninstall() {
     local old_port="" old_hop_end=""
     if load_meta 2>/dev/null; then
         old_port="${HY_PORT:-}"
@@ -5041,8 +6601,6 @@ action_uninstall() {
 
     systemctl stop hysteria-server.service >/dev/null 2>&1 || true
     systemctl disable hysteria-server.service >/dev/null 2>&1 || true
-    disable_auto_update_timer
-    disable_script_auto_update_timer
     warp_uninstall_local 1
     rm -f /root/warp_menu.sh /usr/local/bin/warp
 
@@ -5050,16 +6608,91 @@ action_uninstall() {
           /lib/systemd/system/hysteria-server.service \
           /lib/systemd/system/hysteria-server@.service \
           /etc/systemd/system/hysteria-server@.service
-    rm -f "$SYSCTL_FILE"
-    rm -rf "$BIN_PATH" "$CONF_DIR" "$CLIENT_DIR" /usr/local/bin/hy2 /usr/bin/hy2 "$SELF_PATH"
+    rm -rf "$BIN_PATH" "$CONF_DIR"
+    rm -f "${CLIENT_DIR}/hy-client.yaml" "${CLIENT_DIR}"/url_*.txt
     if id -u "$SERVICE_USER" >/dev/null 2>&1; then
         userdel "$SERVICE_USER" >/dev/null 2>&1 || true
     fi
     systemctl daemon-reload
 
-    clean_all_firewall_rules "$old_port" "$old_hop_end"
-    green "Hysteria 2 及所有关联规则、用户与脚本已彻底清理干净！"
-    exit 0
+    close_firewall_spec "$old_port" "$old_hop_end"
+    local tool
+    for tool in iptables ip6tables; do
+        command -v "$tool" >/dev/null 2>&1 || continue
+        if "$tool" -L HY2_INPUT >/dev/null 2>&1; then
+            if [[ -x "$XRAY_BIN" && -f "$XRAY_META_FILE" ]]; then
+                local keep_xr_tcp
+                keep_xr_tcp=$(awk -F= '/^XR_PORT=/{gsub(/['\''"]/, "", $2); print $2; exit}' "$XRAY_META_FILE" 2>/dev/null || true)
+                "$tool" -F HY2_INPUT 2>/dev/null || true
+                is_valid_port "$keep_xr_tcp" && "$tool" -A HY2_INPUT -p tcp --dport "$keep_xr_tcp" -j ACCEPT 2>/dev/null || true
+            else
+                "$tool" -D INPUT -j HY2_INPUT 2>/dev/null || true
+                "$tool" -F HY2_INPUT 2>/dev/null || true
+                "$tool" -X HY2_INPUT 2>/dev/null || true
+            fi
+        fi
+    done
+    save_firewall >/dev/null 2>&1 || true
+
+    if [[ -x "$XRAY_BIN" ]] && load_xray_meta 2>/dev/null && [[ "${XR_FOLLOW_OUTBOUND:-1}" == "1" ]]; then
+        XR_FOLLOW_OUTBOUND="0"
+        save_xray_meta
+        xray_rebuild_configs "" && xray_restart_and_verify >/dev/null 2>&1 || true
+        yellow "提示: 检测到 VLESS-REALITY 仍在运行，已自动切换为独立纯直连。"
+    fi
+    rebuild_clash_meta_yaml
+    green "Hysteria 2 已卸载完成！"
+}
+
+action_uninstall() {
+    echo ""
+    cyan "============================================================="
+    cyan "                    卸载管理菜单"
+    cyan "============================================================="
+    echo -e " ${GREEN}1.${PLAIN} 仅卸载 Hysteria 2 (保留 VLESS-REALITY 与管理脚本)"
+    echo -e " ${GREEN}2.${PLAIN} 仅卸载 VLESS-REALITY (保留 Hysteria 2 与管理脚本)"
+    echo -e " ${RED}3.${PLAIN} 全部彻底卸载 (删除 Hy2 / Reality / WARP / 定时任务 / 本脚本)"
+    echo -e " ${GREEN}0.${PLAIN} 取消返回"
+    echo "============================================================="
+    local u_opt
+    read -rp "请选择 [0-3]: " u_opt </dev/tty
+    case "$u_opt" in
+        1)
+            local c1
+            read -rp "确认仅卸载 Hysteria 2 吗？[y/N]: " c1 </dev/tty
+            [[ "${c1,,}" == "y" ]] && hy2_only_uninstall || yellow "已取消。"
+            ;;
+        2)
+            xray_uninstall 0
+            ;;
+        3)
+            red "警告: 即将彻底删除 Hysteria 2、VLESS-REALITY、WARP、定时任务、防火墙规则及本管理脚本！"
+            local confirm
+            read -rp "确认全部彻底卸载吗？请输入 yes (或 y) 确认: " confirm </dev/tty
+            confirm="${confirm// /}"
+            if [[ "${confirm,,}" != "yes" && "${confirm,,}" != "y" ]]; then
+                yellow "已取消卸载。"
+                return 0
+            fi
+            local old_port="" old_hop_end=""
+            if load_meta 2>/dev/null; then
+                old_port="${HY_PORT:-}"
+                [[ "${HY_HOP_ENABLE:-0}" == "1" ]] && old_hop_end="${HY_HOP_END:-}"
+            fi
+            disable_auto_update_timer
+            disable_script_auto_update_timer
+            xray_uninstall 1
+            hy2_only_uninstall
+            rm -f "$SYSCTL_FILE"
+            rm -rf "$CLIENT_DIR" /usr/local/bin/hy2 /usr/bin/hy2 "$SELF_PATH"
+            clean_all_firewall_rules "$old_port" "$old_hop_end"
+            green "Hysteria 2、VLESS-REALITY 及所有关联组件已彻底清理干净！"
+            exit 0
+            ;;
+        *)
+            yellow "已取消。"
+            ;;
+    esac
 }
 
 # -------------------- 主菜单 --------------------
@@ -5087,12 +6720,13 @@ show_menu() {
         fi
 
         echo "============================================================="
-        echo -e "       ${GREEN}Hysteria 2 管理脚本 v${SCRIPT_VERSION} (单端口默认 / 跳跃可选)${PLAIN}"
+        echo -e "       ${GREEN}Hysteria 2 & VLESS-REALITY 管理脚本 v${SCRIPT_VERSION}${PLAIN}"
         echo -e "       ${CYAN}安装源: ${SCRIPT_CUSTOM_URL}  (备用: ${SCRIPT_REPO})${PLAIN}"
         echo "============================================================="
-        echo -e " 服务状态 : $(get_service_status_text)   /   内核版本 : ${YELLOW}${local_ver}${PLAIN}"
+        echo -e " Hy2 状态 : $(get_service_status_text)   /   内核版本 : ${YELLOW}${local_ver}${PLAIN}"
         echo -e " 监听端口 : ${CYAN}${port_info}${PLAIN}"
-        echo -e " 内核同步 : $(get_auto_update_status_text)"
+        echo -e " Reality  : $(get_xray_summary_text)"
+        echo -e " 内核同步 : $(get_auto_update_status_text) (Hy2+Xray双核)"
         echo -e " 脚本同步 : $(get_script_auto_update_status_text)"
         echo -e " WARP 出口: $(get_hy_warp_mode_text) ($(get_warp_status_text))"
         echo -e " 静态 ISP : $(get_isp_mode_text)"
@@ -5103,15 +6737,16 @@ show_menu() {
         echo -e " ${GREEN}4.${PLAIN} 查看客户端配置与分享链接"
         echo -e " ${GREEN}5.${PLAIN} 服务控制与一键体检 (启停 / 日志 / 体检)"
         echo " -----------------------------------------------------------"
-        echo -e " ${GREEN}6.${PLAIN} 立即检查并同步官方最新内核"
+        echo -e " ${GREEN}6.${PLAIN} 立即检查并同步官方最新内核 (Hy2 + Xray 双核)"
         echo -e " ${GREEN}7.${PLAIN} 自动与官方保持同步更新设置 (每日 / 每周 / 日志 / 开关)"
         echo -e " ${GREEN}8.${PLAIN} 立即检查并升级本管理脚本 (ouy.cc.cd / GitHub 双源校验)"
         echo -e " ${GREEN}9.${PLAIN} 自动升级本管理脚本设置 (每日 / 每周 / 日志 / 开关)"
         echo -e " ${GREEN}10.${PLAIN} 出口分流与落地管理 (静态 ISP 落地 / WARP 管理 / 智能分流)"
-        echo -e " ${RED}11.${PLAIN} 彻底卸载 Hysteria 2"
+        echo -e " ${GREEN}11.${PLAIN} VLESS-REALITY 管理 (Xray 官方内核 / 一键部署 / 修改 / 同步)"
+        echo -e " ${RED}12.${PLAIN} 卸载管理 (单独卸载 Hy2 / 单独卸载 Reality / 全部卸载)"
         echo -e " ${GREEN}0.${PLAIN} 退出脚本"
         echo "============================================================="
-        read -rp "请输入选项 [0-11]: " choice </dev/tty
+        read -rp "请输入选项 [0-12]: " choice </dev/tty
 
         case "$choice" in
             1) action_install; pause ;;
@@ -5124,9 +6759,10 @@ show_menu() {
             8) action_self_update 0 0; pause ;;
             9) action_script_auto_sync_menu ;;
             10) action_outbound_menu ;;
-            11) action_uninstall; pause ;;
+            11) action_xray_menu ;;
+            12) action_uninstall; pause ;;
             0) exit 0 ;;
-            *) red "无效选项，请输入 0-11 之间的数字！"; sleep 1 ;;
+            *) red "无效选项，请输入 0-12 之间的数字！"; sleep 1 ;;
         esac
     done
 }
@@ -5160,6 +6796,10 @@ case "${1:-}" in
         action_outbound_menu
         exit 0
         ;;
+    --reality|--xray)
+        action_xray_menu
+        exit 0
+        ;;
     --update|--upgrade|--self-update|update|upgrade)
         force_opt=0
         [[ "${2:-}" == "-f" || "${2:-}" == "--force" ]] && force_opt=1
@@ -5172,7 +6812,8 @@ case "${1:-}" in
         ;;
     --version|-v)
         ver_now=$(get_local_core_version)
-        echo "hy2-manager v${SCRIPT_VERSION} (core: ${ver_now:-none})"
+        xr_ver_now=$(get_local_xray_version)
+        echo "hy2-manager v${SCRIPT_VERSION} (hy2-core: ${ver_now:-none}, xray-core: ${xr_ver_now:-none})"
         exit 0
         ;;
 esac
